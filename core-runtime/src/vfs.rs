@@ -1,0 +1,335 @@
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use crate::BindMount;
+
+const MAX_SYMLINK_DEPTH: usize = 40;
+
+#[derive(Debug, Clone)]
+pub struct Vfs {
+    rootfs: PathBuf,
+    binds: Vec<BindMount>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranslatedPath {
+    pub virtual_path: String,
+    pub host_path: PathBuf,
+    pub is_passthrough: bool,
+    pub read_only: bool,
+}
+
+impl Vfs {
+    pub fn new(rootfs: &Path, mut binds: Vec<BindMount>) -> io::Result<Self> {
+        let canonical_rootfs = fs::canonicalize(rootfs)?;
+        for bind in &mut binds {
+            bind.guest = normalize_virtual_path("/", &bind.guest);
+            if let Ok(canon) = fs::canonicalize(&bind.host) {
+                bind.host = canon;
+            }
+        }
+        // Longest guest prefix first for deterministic mount precedence.
+        binds.sort_by(|a, b| b.guest.len().cmp(&a.guest.len()));
+        Ok(Self {
+            rootfs: canonical_rootfs,
+            binds,
+        })
+    }
+
+    pub fn rootfs(&self) -> &Path {
+        &self.rootfs
+    }
+
+    pub fn binds(&self) -> &[BindMount] {
+        &self.binds
+    }
+
+    /// Translate a guest path (relative to `base_cwd` or absolute) to a host path,
+    /// resolving symlinks inside the virtualized rootfs so absolute symlinks
+    /// (e.g. `/bin/sh -> /bin/busybox`) never escape onto the host.
+    pub fn translate(
+        &self,
+        base_cwd: &str,
+        guest_path: &str,
+        follow_last_symlink: bool,
+    ) -> io::Result<TranslatedPath> {
+        let initial = normalize_virtual_path(base_cwd, guest_path);
+        self.resolve_virtual(&initial, follow_last_symlink, 0)
+    }
+
+    fn resolve_virtual(
+        &self,
+        vpath: &str,
+        follow_last_symlink: bool,
+        depth: usize,
+    ) -> io::Result<TranslatedPath> {
+        if depth > MAX_SYMLINK_DEPTH {
+            return Err(io::Error::from_raw_os_error(libc::ELOOP));
+        }
+
+        // Check bind mounts first.
+        if let Some(mapped) = self.match_bind(vpath) {
+            return Ok(mapped);
+        }
+
+        // Check host passthrough mounts (/proc, /sys, standard /dev nodes).
+        if is_passthrough_path(vpath) {
+            return Ok(TranslatedPath {
+                virtual_path: vpath.to_string(),
+                host_path: PathBuf::from(vpath),
+                is_passthrough: true,
+                read_only: false,
+            });
+        }
+
+        let parts: Vec<&str> = vpath.split('/').filter(|p| !p.is_empty()).collect();
+        let mut current_vpath = String::from("/");
+        let mut current_host = self.rootfs.clone();
+
+        for (idx, part) in parts.iter().enumerate() {
+            let is_last = idx + 1 == parts.len();
+            if current_vpath != "/" {
+                current_vpath.push('/');
+            }
+            current_vpath.push_str(part);
+            current_host.push(part);
+
+            // Re-check bind mount / passthrough after appending a component.
+            if let Some(mapped) = self.match_bind(&current_vpath) {
+                if is_last {
+                    return Ok(mapped);
+                }
+                let mut rest = mapped.virtual_path;
+                for rem in &parts[idx + 1..] {
+                    if rest != "/" {
+                        rest.push('/');
+                    }
+                    rest.push_str(rem);
+                }
+                if let Some(full_mapped) = self.match_bind(&rest) {
+                    return Ok(full_mapped);
+                }
+            }
+
+            if is_passthrough_path(&current_vpath) {
+                let mut full_vpath = current_vpath;
+                for rem in &parts[idx + 1..] {
+                    full_vpath.push('/');
+                    full_vpath.push_str(rem);
+                }
+                return Ok(TranslatedPath {
+                    host_path: PathBuf::from(&full_vpath),
+                    virtual_path: full_vpath,
+                    is_passthrough: true,
+                    read_only: false,
+                });
+            }
+
+            // Inspect whether this component is a symlink inside rootfs.
+            if !is_last || follow_last_symlink {
+                match fs::symlink_metadata(&current_host) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        let target = fs::read_link(&current_host)?;
+                        let target_str = target.to_string_lossy();
+                        let parent_vpath = parent_virtual_dir(&current_vpath);
+                        let mut next_vpath = normalize_virtual_path(&parent_vpath, &target_str);
+                        if !is_last {
+                            for rem in &parts[idx + 1..] {
+                                if next_vpath != "/" {
+                                    next_vpath.push('/');
+                                }
+                                next_vpath.push_str(rem);
+                            }
+                        }
+                        return self.resolve_virtual(&next_vpath, follow_last_symlink, depth + 1);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        Ok(TranslatedPath {
+            virtual_path: current_vpath,
+            host_path: current_host,
+            is_passthrough: false,
+            read_only: false,
+        })
+    }
+
+    fn match_bind(&self, vpath: &str) -> Option<TranslatedPath> {
+        for bind in &self.binds {
+            if vpath == bind.guest {
+                return Some(TranslatedPath {
+                    virtual_path: vpath.to_string(),
+                    host_path: bind.host.clone(),
+                    is_passthrough: false,
+                    read_only: bind.read_only,
+                });
+            }
+            let prefix = if bind.guest == "/" {
+                "/".to_string()
+            } else {
+                format!("{}/", bind.guest)
+            };
+            if let Some(rest) = vpath.strip_prefix(&prefix) {
+                return Some(TranslatedPath {
+                    virtual_path: vpath.to_string(),
+                    host_path: bind.host.join(rest),
+                    is_passthrough: false,
+                    read_only: bind.read_only,
+                });
+            }
+        }
+        None
+    }
+
+    /// Map a host path back into a virtual guest path if it lies inside rootfs or a bind mount.
+    pub fn host_to_virtual(&self, host_path: &Path) -> Option<String> {
+        for bind in &self.binds {
+            if let Ok(rel) = host_path.strip_prefix(&bind.host) {
+                let rel_str = rel.to_string_lossy();
+                if rel_str.is_empty() {
+                    return Some(bind.guest.clone());
+                }
+                return Some(normalize_virtual_path(&bind.guest, &rel_str));
+            }
+        }
+        if let Ok(rel) = host_path.strip_prefix(&self.rootfs) {
+            let rel_str = rel.to_string_lossy();
+            if rel_str.is_empty() {
+                return Some("/".to_string());
+            }
+            return Some(format!("/{}", rel_str));
+        }
+        None
+    }
+
+    pub fn is_inside_rootfs(&self, host_path: &Path) -> bool {
+        host_path.starts_with(&self.rootfs)
+    }
+}
+
+pub fn normalize_virtual_path(base_cwd: &str, raw: &str) -> String {
+    let mut stack: Vec<&str> = Vec::new();
+    let combined = if raw.starts_with('/') {
+        raw.to_string()
+    } else if base_cwd.ends_with('/') {
+        format!("{base_cwd}{raw}")
+    } else {
+        format!("{base_cwd}/{raw}")
+    };
+
+    for comp in combined.split('/') {
+        match comp {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            other => stack.push(other),
+        }
+    }
+
+    if stack.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", stack.join("/"))
+    }
+}
+
+fn parent_virtual_dir(vpath: &str) -> String {
+    if vpath == "/" {
+        return "/".to_string();
+    }
+    match vpath.rfind('/') {
+        Some(0) | None => "/".to_string(),
+        Some(pos) => vpath[..pos].to_string(),
+    }
+}
+
+pub fn is_passthrough_path(vpath: &str) -> bool {
+    matches!(
+        vpath,
+        "/proc"
+            | "/sys"
+            | "/dev/null"
+            | "/dev/zero"
+            | "/dev/full"
+            | "/dev/random"
+            | "/dev/urandom"
+            | "/dev/tty"
+            | "/dev/ptmx"
+            | "/dev/stdin"
+            | "/dev/stdout"
+            | "/dev/stderr"
+            | "/dev/kgsl-3d0"
+            | "/dev/ashmem"
+            | "/dev/ion"
+            | "/dev/dma_heap"
+            | "/dev/dri"
+    ) || vpath.starts_with("/proc/")
+        || vpath.starts_with("/sys/")
+        || vpath.starts_with("/dev/pts/")
+        || vpath.starts_with("/dev/fd/")
+        || vpath.starts_with("/dev/dma_heap/")
+        || vpath.starts_with("/dev/dri/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn normalizes_and_clamps_dotdot() {
+        assert_eq!(normalize_virtual_path("/", "/etc/../etc/os-release"), "/etc/os-release");
+        assert_eq!(normalize_virtual_path("/", "/../../../../etc/passwd"), "/etc/passwd");
+        assert_eq!(normalize_virtual_path("/etc", "../bin/sh"), "/bin/sh");
+        assert_eq!(normalize_virtual_path("/etc", "../../../../"), "/");
+    }
+
+    #[test]
+    fn resolves_absolute_symlink_inside_rootfs() {
+        let dir = std::env::temp_dir().join(format!("lar-vfs-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        fs::write(dir.join("bin/busybox"), b"stub").unwrap();
+        symlink("/bin/busybox", dir.join("bin/sh")).unwrap();
+
+        let vfs = Vfs::new(&dir, vec![]).unwrap();
+        let followed = vfs.translate("/", "/bin/sh", true).unwrap();
+        assert_eq!(followed.virtual_path, "/bin/busybox");
+        assert_eq!(followed.host_path, vfs.rootfs().join("bin/busybox"));
+
+        let unfollowed = vfs.translate("/", "/bin/sh", false).unwrap();
+        assert_eq!(unfollowed.virtual_path, "/bin/sh");
+        assert_eq!(unfollowed.host_path, vfs.rootfs().join("bin/sh"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bind_mount_takes_precedence() {
+        let base = std::env::temp_dir().join(format!("lar-vfs-bind-{}", std::process::id()));
+        let rootfs = base.join("rootfs");
+        let shared = base.join("shared");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&rootfs).unwrap();
+        fs::create_dir_all(&shared).unwrap();
+
+        let vfs = Vfs::new(
+            &rootfs,
+            vec![BindMount {
+                host: shared.clone(),
+                guest: "/run/lar".to_string(),
+                read_only: false,
+            }],
+        )
+        .unwrap();
+
+        let mapped = vfs.translate("/", "/run/lar/wayland-0", true).unwrap();
+        assert_eq!(mapped.host_path, fs::canonicalize(&shared).unwrap().join("wayland-0"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}

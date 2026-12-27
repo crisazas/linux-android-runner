@@ -1,0 +1,1500 @@
+package com.lar.runner
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.Context
+import android.content.Intent
+import android.content.SharedPreferences
+import android.graphics.Color
+import android.graphics.Typeface
+import android.os.Bundle
+import android.text.Editable
+import android.text.TextWatcher
+import android.util.Log
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.ScrollView
+import android.widget.TextView
+import com.lar.runner.rootfs.AppCatalog
+import com.lar.runner.rootfs.CatalogApp
+import com.lar.runner.rootfs.DesktopEntryParser
+import com.lar.runner.rootfs.DistroKind
+import com.lar.runner.rootfs.DistroPreset
+import com.lar.runner.rootfs.LinuxDesktopApp
+import com.lar.runner.rootfs.RootfsManager
+import com.lar.runner.runtime.DeviceProfile
+import com.lar.runner.runtime.ExecutionMode
+import com.lar.runner.runtime.InputMode
+import com.lar.runner.runtime.RootStatus
+import com.lar.runner.runtime.RuntimeLauncher
+import com.lar.runner.runtime.StorageShareMode
+import com.lar.runner.service.ActiveSessionInfo
+import com.lar.runner.service.LinuxSessionService
+import com.lar.runner.ui.M3ExpressiveTheme
+import com.lar.runner.wayland.WaylandBridge
+import java.io.BufferedReader
+import java.io.File
+import java.io.InputStreamReader
+
+class MainActivity : Activity() {
+    companion object {
+        private const val TAG = "LarMainActivity"
+    }
+
+    private enum class NavTab(val id: String, val label: String, val glyph: String) {
+        // Clean custom-drawn monochrome glyphs so Android never substitutes colored emoji
+        // (such as yellow lightning bolt) in the M3 Expressive navigation bar.
+        APPS("apps", "Apps", "⊞"),
+        STORE("store", "Store", "＋"),
+        RUNNING("running", "Running", "◉"),
+        SYSTEM("system", "System", "⚙")
+    }
+
+    private lateinit var m3: M3ExpressiveTheme
+    private lateinit var launcher: RuntimeLauncher
+    private lateinit var rootfsManager: RootfsManager
+
+    // Persistent top & navigation chrome
+    private lateinit var topTitle: TextView
+    private lateinit var topSubtitle: TextView
+    private lateinit var statusChip: TextView
+    private lateinit var pageContent: LinearLayout
+    private lateinit var pageScroll: ScrollView
+    private lateinit var bottomNavRow: LinearLayout
+
+    // Live operation banner (visible on every tab during bootstrap / package install)
+    private lateinit var busyBanner: LinearLayout
+    private lateinit var busyTitle: TextView
+    private lateinit var busyBar: ProgressBar
+
+    // App state
+    private lateinit var uiPrefs: SharedPreferences
+    private var currentTab: NavTab = NavTab.APPS
+    private var selectedMode: ExecutionMode = ExecutionMode.ROOTLESS
+    private var selectedInputMode: InputMode = InputMode.TOUCH
+    private var showFloatingKbButton: Boolean = false
+    private var selectedStorageMode: StorageShareMode = StorageShareMode.READ_ONLY
+    private var turnipEnabled: Boolean = true
+    private var rootStatus: RootStatus = RootStatus.UNAVAILABLE
+    private var deviceProfile: DeviceProfile? = null
+    private var storeCategoryFilter: String = "All"
+    private var storeSearchQuery: String = ""
+    private var lastCustomCommand: String = "/usr/bin/foot /bin/bash"
+    private val logLines = ArrayList<String>()
+
+    @Volatile
+    private var installing = false
+
+    @Volatile
+    private var installingPkgId: String? = null
+
+    private val sessionListener: () -> Unit = {
+        runOnUiThread {
+            rebuildBottomNav()
+            if (currentTab == NavTab.RUNNING || currentTab == NavTab.APPS) {
+                renderCurrentTab()
+            }
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        m3 = M3ExpressiveTheme(this)
+        launcher = RuntimeLauncher(this)
+        rootfsManager = RootfsManager(this)
+        uiPrefs = getSharedPreferences(WaylandWindowActivity.UI_PREFS, Context.MODE_PRIVATE)
+        selectedInputMode = InputMode.fromCli(uiPrefs.getString(WaylandWindowActivity.PREF_INPUT_MODE, InputMode.TOUCH.cliValue))
+        showFloatingKbButton = uiPrefs.getBoolean(WaylandWindowActivity.PREF_FLOATING_KB_BTN, false)
+
+        // Match status and navigation bars to M3 Expressive surface
+        window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+        window.statusBarColor = m3.surface
+        window.navigationBarColor = m3.surfaceContainerLow
+
+        // Smart default: if Root rootfs is already installed and root is present, select Root.
+        if (rootfsManager.isInstalled(ExecutionMode.ROOT) && launcher.isRootAvailable()) {
+            selectedMode = ExecutionMode.ROOT
+        }
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(m3.surface)
+        }
+
+        // Expressive Top App Bar
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(m3.dp(22), m3.dp(42), m3.dp(20), m3.dp(12))
+        }
+        val titleCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        topTitle = TextView(this).apply {
+            text = "Apps"
+            textSize = 30f
+            setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
+            setTextColor(m3.onSurface)
+            letterSpacing = -0.02f
+        }
+        topSubtitle = TextView(this).apply {
+            text = "Linux Runner"
+            textSize = 13f
+            setTextColor(m3.onSurfaceVariant)
+            setPadding(0, m3.dp(2), 0, 0)
+        }
+        titleCol.addView(topTitle)
+        titleCol.addView(topSubtitle)
+
+        statusChip = TextView(this).apply {
+            text = "…"
+            textSize = 11.5f
+            setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
+            setTextColor(m3.onTertiaryContainer)
+            background = m3.rippleShape(m3.tertiaryContainer, 999f)
+            setPadding(m3.dp(14), m3.dp(8), m3.dp(14), m3.dp(8))
+            setOnClickListener { switchTab(NavTab.SYSTEM) }
+        }
+        topBar.addView(titleCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        topBar.addView(statusChip)
+        root.addView(topBar)
+
+        // Global progress banner for active installs
+        busyBanner = m3.makeCard(this, m3.primaryContainer, radiusDp = 20f, padH = 18, padV = 12).apply {
+            visibility = View.GONE
+        }
+        busyTitle = TextView(this).apply {
+            textSize = 12.5f
+            setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
+            setTextColor(m3.onPrimaryContainer)
+        }
+        busyBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            isIndeterminate = true
+            setPadding(0, m3.dp(8), 0, 0)
+        }
+        busyBanner.addView(busyTitle)
+        busyBanner.addView(busyBar)
+        root.addView(
+            busyBanner,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                leftMargin = m3.dp(18)
+                rightMargin = m3.dp(18)
+                bottomMargin = m3.dp(10)
+            }
+        )
+
+        // Main scrollable page container
+        pageContent = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(m3.dp(18), m3.dp(4), m3.dp(18), m3.dp(24))
+        }
+        pageScroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            addView(pageContent)
+        }
+        root.addView(pageScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        // Material 3 Expressive Floating-Pill Navigation Bar
+        val navWrapper = FrameLayout(this).apply {
+            setBackgroundColor(m3.surfaceContainerLow)
+            setPadding(m3.dp(14), m3.dp(10), m3.dp(14), m3.dp(18))
+        }
+        bottomNavRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            background = m3.shape(m3.surfaceContainer, 999f)
+            setPadding(m3.dp(8), m3.dp(6), m3.dp(8), m3.dp(6))
+        }
+        navWrapper.addView(
+            bottomNavRow,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+        root.addView(navWrapper)
+
+        setContentView(root)
+        LinuxSessionService.addSessionListener(sessionListener)
+        rebuildBottomNav()
+        refreshDeviceProfile()
+        renderCurrentTab()
+        handleIntentExtras(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        WaylandBridge.setForegroundActivity(this)
+        selectedInputMode = InputMode.fromCli(uiPrefs.getString(WaylandWindowActivity.PREF_INPUT_MODE, selectedInputMode.cliValue))
+        showFloatingKbButton = uiPrefs.getBoolean(WaylandWindowActivity.PREF_FLOATING_KB_BTN, false)
+        refreshDeviceProfile()
+        rebuildBottomNav()
+        renderCurrentTab()
+    }
+
+    override fun onPause() {
+        WaylandBridge.clearForegroundActivity(this)
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        LinuxSessionService.removeSessionListener(sessionListener)
+        super.onDestroy()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleIntentExtras(intent)
+    }
+
+    private fun switchTab(tab: NavTab) {
+        currentTab = tab
+        rebuildBottomNav()
+        renderCurrentTab()
+        pageScroll.scrollTo(0, 0)
+    }
+
+    private fun rebuildBottomNav() {
+        bottomNavRow.removeAllViews()
+        val runningCount = LinuxSessionService.getActiveSessions().size
+
+        for (tab in NavTab.values()) {
+            val active = tab == currentTab
+            val item = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setPadding(m3.dp(4), m3.dp(6), m3.dp(4), m3.dp(6))
+                setOnClickListener { switchTab(tab) }
+            }
+
+            val badgeText = if (tab == NavTab.RUNNING && runningCount > 0) {
+                "${tab.glyph} $runningCount"
+            } else {
+                tab.glyph
+            }
+            val indicator = TextView(this).apply {
+                text = badgeText
+                textSize = 15f
+                setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
+                gravity = Gravity.CENTER
+                setTextColor(if (active) m3.onPrimaryContainer else m3.onSurfaceVariant)
+                background = if (active) m3.shape(m3.primaryContainer, 999f) else null
+                setPadding(m3.dp(20), m3.dp(5), m3.dp(20), m3.dp(5))
+            }
+            val lbl = TextView(this).apply {
+                text = tab.label
+                textSize = 11.5f
+                gravity = Gravity.CENTER
+                setTypeface(Typeface.SANS_SERIF, if (active) Typeface.BOLD else Typeface.NORMAL)
+                setTextColor(if (active) m3.onSurface else m3.onSurfaceVariant)
+                setPadding(0, m3.dp(3), 0, 0)
+            }
+            item.addView(indicator)
+            item.addView(lbl)
+            bottomNavRow.addView(item, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }
+    }
+
+    private fun updateTopChrome() {
+        val rootfs = rootfsManager.rootfsDirFor(selectedMode)
+        val distro = if (rootfsManager.isInstalled(selectedMode)) AppCatalog.detectDistro(rootfs) else null
+        val modeTag = if (selectedMode == ExecutionMode.ROOT) "Root" else "Rootless"
+        val hasTurnip = turnipEnabled && DeviceProfile.findTurnipIcd(rootfs) != null
+
+        topTitle.text = when (currentTab) {
+            NavTab.APPS -> "Linux Apps"
+            NavTab.STORE -> "App Store"
+            NavTab.RUNNING -> "Running"
+            NavTab.SYSTEM -> "System"
+        }
+        topSubtitle.text = when (currentTab) {
+            NavTab.APPS -> distro?.let { "${it.label} · $modeTag · ${selectedInputMode.label}" } ?: "Set up a Linux environment"
+            NavTab.STORE -> distro?.let { "Install packages via ${it.pkgManagerName} (${it.label})" } ?: "Install a distro first"
+            NavTab.RUNNING -> "Manage active windows & background services"
+            NavTab.SYSTEM -> deviceProfile?.let { "${it.model} · ${it.gpuFamily.label} · ${it.cpuCores}c/${it.totalRamGb}GB" }
+                ?: "Hardware, storage, GPU & logs"
+        }
+        statusChip.text = when {
+            hasTurnip -> "Vulkan · $modeTag"
+            else -> modeTag
+        }
+        statusChip.background = m3.rippleShape(
+            if (hasTurnip) m3.tertiaryContainer else m3.secondaryContainer,
+            999f
+        )
+        statusChip.setTextColor(if (hasTurnip) m3.onTertiaryContainer else m3.onSecondaryContainer)
+    }
+
+    private fun renderCurrentTab() {
+        updateTopChrome()
+        pageContent.removeAllViews()
+        when (currentTab) {
+            NavTab.APPS -> renderAppsTab()
+            NavTab.STORE -> renderStoreTab()
+            NavTab.RUNNING -> renderRunningTab()
+            NavTab.SYSTEM -> renderSystemTab()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // TAB 1: APPS (Clean launcher — only installed apps + quick input toggle)
+    // -------------------------------------------------------------------------
+    private fun renderAppsTab() {
+        val rootfs = rootfsManager.rootfsDirFor(selectedMode)
+        if (!rootfsManager.isInstalled(selectedMode)) {
+            pageContent.addView(buildOnboardingCard())
+            return
+        }
+
+        // Compact pill selector for default Launch Input (Touch vs Mouse/Trackpad)
+        val inputCard = m3.makeCard(this, m3.surfaceContainerLow, radiusDp = 24f, padH = 16, padV = 14)
+        val inputRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val inputTitle = TextView(this).apply {
+            text = "Input Mode"
+            textSize = 13.5f
+            setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
+            setTextColor(m3.onSurface)
+            setPadding(m3.dp(4), 0, m3.dp(14), 0)
+        }
+        val seg = m3.makeSegmentedToggle(
+            this,
+            listOf(
+                "Touch" to (selectedInputMode == InputMode.TOUCH),
+                "Mouse / Pad" to (selectedInputMode == InputMode.TRACKPAD)
+            )
+        ) { idx ->
+            selectedInputMode = if (idx == 0) InputMode.TOUCH else InputMode.TRACKPAD
+            uiPrefs.edit().putString(WaylandWindowActivity.PREF_INPUT_MODE, selectedInputMode.cliValue).apply()
+            renderCurrentTab()
+        }
+        inputRow.addView(inputTitle)
+        inputRow.addView(seg, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        inputCard.addView(inputRow)
+        pageContent.addView(
+            inputCard,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = m3.dp(14)
+            }
+        )
+
+        // Active sessions quick pill if anything is running in background
+        val running = LinuxSessionService.getActiveSessions()
+        if (running.isNotEmpty()) {
+            val pill = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = m3.rippleShape(m3.tertiaryContainer, 20f)
+                setPadding(m3.dp(18), m3.dp(12), m3.dp(14), m3.dp(12))
+                setOnClickListener { switchTab(NavTab.RUNNING) }
+            }
+            val txt = TextView(this).apply {
+                text = "◉  ${running.size} app(s) running in background"
+                textSize = 13f
+                setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
+                setTextColor(m3.onTertiaryContainer)
+            }
+            val manage = TextView(this).apply {
+                text = "Manage →"
+                textSize = 12f
+                setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
+                setTextColor(m3.onTertiaryContainer)
+            }
+            pill.addView(txt, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            pill.addView(manage)
+            pageContent.addView(
+                pill,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = m3.dp(14)
+                }
+            )
+        }
+
+        val apps = DesktopEntryParser.scanApps(rootfs)
+        if (apps.isEmpty()) {
+            val emptyCard = m3.makeCard(this, m3.surfaceContainer, radiusDp = 28f, padH = 22, padV = 24)
+            val h = TextView(this).apply {
+                text = "No GUI apps installed yet"
+                textSize = 18f
+                setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
+                setTextColor(m3.onSurface)
+            }
+            val p = TextView(this).apply {
+                text = "Open the Store tab to install Foot Terminal, Firefox, GIMP, Turnip Vulkan GPU, and more in one tap."
+                textSize = 13.5f
+                setTextColor(m3.onSurfaceVariant)
+                setPadding(0, m3.dp(6), 0, m3.dp(16))
+            }
+            val goStore = m3.makePillButton(this, "Browse App Store", m3.primary, m3.onPrimary, padH = 24, padV = 13) {
+                switchTab(NavTab.STORE)
+            }
+            emptyCard.addView(h)
+            emptyCard.addView(p)
+            emptyCard.addView(goStore)
+            pageContent.addView(emptyCard)
+            return
+        }
+
+        // Clean 2-column M3 Expressive App Grid
+        var row: LinearLayout? = null
+        apps.forEachIndexed { idx, app ->
+            if (idx % 2 == 0) {
+                row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                }
+                pageContent.addView(
+                    row,
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = m3.dp(12)
+                    }
+                )
+            }
+            val tile = buildAppTile(app, rootfs)
+            val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                if (idx % 2 == 0) rightMargin = m3.dp(6) else leftMargin = m3.dp(6)
+            }
+            row?.addView(tile, lp)
+        }
+        if (apps.size % 2 == 1) {
+            row?.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f).apply { leftMargin = m3.dp(6) })
+        }
+
+        // Prominent "Get More Apps" Expressive tonal button
+        val moreBtn = m3.makePillButton(
+            this,
+            "＋  Install More Apps from Store",
+            m3.secondaryContainer,
+            m3.onSecondaryContainer,
+            padH = 20,
+            padV = 14,
+            textSp = 13.5f
+        ) { switchTab(NavTab.STORE) }
+        pageContent.addView(
+            moreBtn,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = m3.dp(8)
+            }
+        )
+    }
+
+    private fun buildAppTile(app: LinuxDesktopApp, rootfs: File): View {
+        val tile = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = m3.rippleShape(m3.surfaceContainer, 28f)
+            setPadding(m3.dp(16), m3.dp(18), m3.dp(16), m3.dp(14))
+            setOnClickListener { launchDesktopCommand(app.execArgs, rootfs, app.name, selectedInputMode) }
+        }
+
+        val topRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val iconView: View = if (app.iconBitmap != null) {
+            ImageView(this).apply {
+                setImageBitmap(app.iconBitmap)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+            }
+        } else {
+            TextView(this).apply {
+                text = app.name.take(2).uppercase()
+                gravity = Gravity.CENTER
+                textSize = 18f
+                setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
+                setTextColor(m3.onPrimaryContainer)
+                background = m3.shape(m3.primaryContainer, 18f)
+            }
+        }
+        topRow.addView(iconView, LinearLayout.LayoutParams(m3.dp(50), m3.dp(50)))
+        tile.addView(topRow)
+
+        val nameTv = TextView(this).apply {
+            text = app.name
+            textSize = 15.5f
+            maxLines = 1
+            setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
+            setTextColor(m3.onSurface)
+            setPadding(0, m3.dp(12), 0, m3.dp(2))
+        }
+        val descTv = TextView(this).apply {
+            text = app.comment
+            textSize = 11.5f
+            maxLines = 2
+            minLines = 2
+            setTextColor(m3.onSurfaceVariant)
+        }
+        tile.addView(nameTv)
+        tile.addView(descTv)
+
+        return tile
+    }
+
+    private fun buildOnboardingCard(): View {
+        val card = m3.makeCard(this, m3.surfaceContainer, radiusDp = 28f, padH = 22, padV = 24)
+        val h = TextView(this).apply {
+            text = "Welcome to Linux Runner"
+            textSize = 22f
+            setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
+            setTextColor(m3.onSurface)
+        }
+        val p = TextView(this).apply {
+            text = "Pick a Linux distribution for ${selectedMode.cliValue} mode. Everything downloads and configures automatically — zero terminal setup required."
+            textSize = 13.5f
+            setTextColor(m3.onSurfaceVariant)
+            setPadding(0, m3.dp(8), 0, m3.dp(18))
+        }
+        val debBtn = m3.makePillButton(
+            this,
+            "Install Debian Testing ARM64 (~30 MB)",
+            m3.primary,
+            m3.onPrimary,
+            padH = 20,
+            padV = 15,
+            textSp = 14f
+        ) { startBootstrap(DistroPreset.DEBIAN_TESTING) }
+        val alpBtn = m3.makePillButton(
+            this,
+            "Install Alpine 3.21 + Foot (~16 MB)",
+            m3.secondaryContainer,
+            m3.onSecondaryContainer,
+            padH = 20,
+            padV = 15,
+            textSp = 14f
+        ) { startBootstrap(DistroPreset.ALPINE_FOOT) }
+
+        card.addView(h)
+        card.addView(p)
+        card.addView(
+            debBtn,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = m3.dp(10)
+            }
+        )
+        card.addView(
+            alpBtn,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+        return card
+    }
+
+    // -------------------------------------------------------------------------
+    // TAB 2: APP STORE (Dedicated Homebrew-style 1-tap package installer)
+    // -------------------------------------------------------------------------
+    private fun renderStoreTab() {
+        val rootfs = rootfsManager.rootfsDirFor(selectedMode)
+        if (!rootfsManager.isInstalled(selectedMode)) {
+            pageContent.addView(buildOnboardingCard())
+            return
+        }
+        val distro = AppCatalog.detectDistro(rootfs)
+
+        // M3 Search Bar + Direct custom package install
+        val searchRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = m3.shape(m3.surfaceContainerHigh, 999f)
+            setPadding(m3.dp(18), m3.dp(4), m3.dp(8), m3.dp(4))
+        }
+        val searchInput = EditText(this).apply {
+            hint = "Search apps or type any ${distro.pkgManagerName} package…"
+            setText(storeSearchQuery)
+            setSelection(storeSearchQuery.length)
+            setTextColor(m3.onSurface)
+            setHintTextColor(m3.onSurfaceVariant)
+            background = null
+            textSize = 13.5f
+            isSingleLine = true
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    val q = s?.toString() ?: ""
+                    if (q != storeSearchQuery) {
+                        storeSearchQuery = q
+                        renderStoreListOnly(rootfs, distro)
+                    }
+                }
+            })
+        }
+        val customInstallBtn = m3.makePillButton(
+            this,
+            "Install",
+            m3.primaryContainer,
+            m3.onPrimaryContainer,
+            padH = 16,
+            padV = 9,
+            textSp = 12f
+        ) {
+            val raw = searchInput.text.toString().trim()
+            if (raw.isNotEmpty()) {
+                val pkgs = raw.split(Regex("\\s+")).filter { it.matches(Regex("[A-Za-z0-9.+:_-]+")) }
+                if (pkgs.isNotEmpty()) {
+                    installRawPackages(pkgs.joinToString(" "), pkgs)
+                }
+            }
+        }
+        searchRow.addView(searchInput, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        searchRow.addView(customInstallBtn)
+        pageContent.addView(
+            searchRow,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = m3.dp(12)
+            }
+        )
+
+        // Category Filter Chips (Horizontal Scroll)
+        val categories = listOf("All") + AppCatalog.entries.map { it.category }.distinct()
+        val chipsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        for (cat in categories) {
+            val selected = cat == storeCategoryFilter
+            val chip = m3.makePillButton(
+                this,
+                cat,
+                if (selected) m3.primary else m3.surfaceContainerHigh,
+                if (selected) m3.onPrimary else m3.onSurfaceVariant,
+                padH = 16,
+                padV = 8,
+                textSp = 12f
+            ) {
+                storeCategoryFilter = cat
+                renderCurrentTab()
+            }
+            chipsRow.addView(
+                chip,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    rightMargin = m3.dp(8)
+                }
+            )
+        }
+        val chipScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(chipsRow)
+        }
+        pageContent.addView(
+            chipScroll,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = m3.dp(14)
+            }
+        )
+
+        val listHost = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            tag = "store_list_host"
+        }
+        pageContent.addView(listHost)
+        populateStoreList(listHost, rootfs, distro)
+    }
+
+    private fun renderStoreListOnly(rootfs: File, distro: DistroKind) {
+        val host = pageContent.findViewWithTag<LinearLayout>("store_list_host") ?: return
+        host.removeAllViews()
+        populateStoreList(host, rootfs, distro)
+    }
+
+    private fun populateStoreList(host: LinearLayout, rootfs: File, distro: DistroKind) {
+        val q = storeSearchQuery.trim().lowercase()
+        val filtered = AppCatalog.entries.filter { entry ->
+            val pkgs = AppCatalog.packagesFor(distro, entry)
+            pkgs.isNotEmpty() &&
+                (storeCategoryFilter == "All" || entry.category == storeCategoryFilter) &&
+                (q.isEmpty() ||
+                    entry.name.lowercase().contains(q) ||
+                    entry.description.lowercase().contains(q) ||
+                    entry.category.lowercase().contains(q) ||
+                    pkgs.any { it.lowercase().contains(q) })
+        }
+
+        if (filtered.isEmpty()) {
+            val hint = TextView(this).apply {
+                text = "No catalog match for \"$storeSearchQuery\". Tap Install in the search bar to install it directly via ${distro.pkgManagerName}."
+                textSize = 13f
+                setTextColor(m3.onSurfaceVariant)
+                setPadding(m3.dp(8), m3.dp(12), m3.dp(8), m3.dp(12))
+            }
+            host.addView(hint)
+            return
+        }
+
+        for (entry in filtered) {
+            host.addView(buildStoreCard(entry, rootfs, distro))
+        }
+    }
+
+    private fun buildStoreCard(app: CatalogApp, rootfs: File, distro: DistroKind): View {
+        val installed = AppCatalog.isInstalled(rootfs, app)
+        val isBusy = installingPkgId == app.id
+        val anyBusy = installingPkgId != null
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = m3.shape(m3.surfaceContainer, 24f)
+            setPadding(m3.dp(18), m3.dp(16), m3.dp(16), m3.dp(16))
+        }
+
+        val badgeIcon = TextView(this).apply {
+            text = when (app.category) {
+                "GPU" -> "◈"
+                "Browser" -> "◎"
+                "Terminal" -> ">_"
+                "Audio" -> "♪"
+                "Media" -> "▶"
+                "Graphics" -> "✦"
+                "Dev" -> "{}"
+                else -> app.name.take(2).uppercase()
+            }
+            textSize = 16f
+            setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setTextColor(if (installed) m3.onTertiaryContainer else m3.onPrimaryContainer)
+            background = m3.shape(if (installed) m3.tertiaryContainer else m3.primaryContainer, 16f)
+        }
+        card.addView(badgeIcon, LinearLayout.LayoutParams(m3.dp(46), m3.dp(46)))
+
+        val textCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(m3.dp(14), 0, m3.dp(12), 0)
+        }
+        val titleTv = TextView(this).apply {
+            text = app.name
+            textSize = 15f
+            setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
+            setTextColor(m3.onSurface)
+        }
+        val subTv = TextView(this).apply {
+            text = "${app.category} · ${app.description}"
+            textSize = 12f
+            setTextColor(m3.onSurfaceVariant)
+            setPadding(0, m3.dp(2), 0, 0)
+        }
+        textCol.addView(titleTv)
+        textCol.addView(subTv)
+        card.addView(textCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        val actionBtn = when {
+            isBusy -> m3.makePillButton(this, "…", m3.surfaceContainerHighest, m3.primary, padH = 16, padV = 10, textSp = 12f) {}
+            installed -> {
+                val launchCmd = AppCatalog.resolveLaunchCommand(rootfs, app)
+                if (launchCmd != null) {
+                    m3.makePillButton(this, "Open", m3.tertiaryContainer, m3.onTertiaryContainer, padH = 18, padV = 10, textSp = 12f) {
+                        launchDesktopCommand(launchCmd, rootfs, app.name, selectedInputMode)
+                    }
+                } else {
+                    m3.makePillButton(this, "Installed", m3.surfaceContainerHigh, m3.onSurfaceVariant, padH = 14, padV = 10, textSp = 11.5f) {}
+                }
+            }
+            else -> m3.makePillButton(
+                this,
+                "Install",
+                if (anyBusy) m3.surfaceContainerHigh else m3.primary,
+                if (anyBusy) m3.onSurfaceVariant else m3.onPrimary,
+                padH = 18,
+                padV = 10,
+                textSp = 12f
+            ) {
+                if (!anyBusy) installCatalogApp(app)
+            }
+        }
+        card.addView(actionBtn)
+
+        card.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = m3.dp(10) }
+        return card
+    }
+
+    // -------------------------------------------------------------------------
+    // TAB 3: RUNNING (Background Sessions & Resource Manager)
+    // -------------------------------------------------------------------------
+    private fun renderRunningTab() {
+        val active = LinuxSessionService.getActiveSessions()
+        val waylandUp = WaylandBridge.isRunning
+
+        // Summary Hero Card
+        val hero = m3.makeCard(
+            this,
+            if (active.isNotEmpty() || waylandUp) m3.surfaceContainer else m3.surfaceContainerLow,
+            radiusDp = 28f,
+            padH = 22,
+            padV = 22
+        )
+        val heroTitle = TextView(this).apply {
+            text = when {
+                active.isNotEmpty() -> "${active.size} Active Linux Session(s)"
+                waylandUp -> "Servers Idle"
+                else -> "Everything Stopped"
+            }
+            textSize = 20f
+            setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
+            setTextColor(m3.onSurface)
+        }
+        val heroSub = TextView(this).apply {
+            text = when {
+                active.isNotEmpty() -> "Wayland compositor & AAudio are running. When the last app stops, all background daemons shut down automatically."
+                waylandUp -> "No Linux apps active. Tap Stop All to release Wayland & AAudio servers."
+                else -> "Zero Linux processes, zero background CPU or RAM overhead."
+            }
+            textSize = 13f
+            setTextColor(m3.onSurfaceVariant)
+            setPadding(0, m3.dp(6), 0, m3.dp(16))
+        }
+        hero.addView(heroTitle)
+        hero.addView(heroSub)
+
+        val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val stopAllBtn = m3.makePillButton(
+            this,
+            "Stop All & Clean Daemons",
+            if (active.isNotEmpty() || waylandUp) m3.errorContainer else m3.surfaceContainerHigh,
+            if (active.isNotEmpty() || waylandUp) m3.onErrorContainer else m3.onSurfaceVariant,
+            padH = 18,
+            padV = 12,
+            textSp = 12.5f
+        ) {
+            LinuxSessionService.stopAll(this)
+            appendLog("Stopped all sessions, Wayland, AAudio, and background daemons.")
+        }
+        val sweepBtn = m3.makePillButton(
+            this,
+            "Sweep Orphans",
+            m3.secondaryContainer,
+            m3.onSecondaryContainer,
+            padH = 16,
+            padV = 12,
+            textSp = 12.5f
+        ) {
+            LinuxSessionService.pruneOrphans(this, rootfsManager.rootfsDirFor(selectedMode))
+            appendLog("Swept idle orphan processes inside ${rootfsManager.rootfsDirFor(selectedMode).name}.")
+        }
+        btnRow.addView(stopAllBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f).apply {
+            rightMargin = m3.dp(8)
+        })
+        btnRow.addView(sweepBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        hero.addView(btnRow)
+        pageContent.addView(
+            hero,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = m3.dp(14)
+            }
+        )
+
+        if (active.isNotEmpty()) {
+            pageContent.addView(m3.makeSectionTitle(this, "ACTIVE SESSIONS"))
+            for (session in active) {
+                pageContent.addView(buildSessionCard(session))
+            }
+        }
+
+        // Quick custom command launcher (cleanly tucked here instead of cluttering Apps)
+        pageContent.addView(m3.makeSectionTitle(this, "RUN CUSTOM COMMAND"))
+        val cmdCard = m3.makeCard(this, m3.surfaceContainer, radiusDp = 24f, padH = 16, padV = 14)
+        val cmdRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val cmdInput = EditText(this).apply {
+            setText(lastCustomCommand)
+            hint = "/usr/bin/foot /bin/bash"
+            setTextColor(m3.onSurface)
+            setHintTextColor(m3.onSurfaceVariant)
+            background = null
+            textSize = 13f
+            typeface = Typeface.MONOSPACE
+            isSingleLine = true
+        }
+        val runBtn = m3.makePillButton(this, "Run", m3.primary, m3.onPrimary, padH = 18, padV = 10, textSp = 12.5f) {
+            lastCustomCommand = cmdInput.text.toString().trim()
+            val args = lastCustomCommand.split(Regex("\\s+")).filter { it.isNotEmpty() }
+            launchDesktopCommand(args, inputModeOverride = selectedInputMode)
+        }
+        cmdRow.addView(cmdInput, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        cmdRow.addView(runBtn)
+        cmdCard.addView(cmdRow)
+        pageContent.addView(cmdCard)
+    }
+
+    private fun buildSessionCard(session: ActiveSessionInfo): View {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = m3.shape(m3.surfaceContainer, 22f)
+            setPadding(m3.dp(18), m3.dp(14), m3.dp(14), m3.dp(14))
+        }
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val title = TextView(this).apply {
+            text = session.label
+            textSize = 15f
+            setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
+            setTextColor(m3.onSurface)
+        }
+        val meta = TextView(this).apply {
+            text = "${session.mode.cliValue} · ${session.inputMode.label} · ${session.command}"
+            textSize = 11.5f
+            setTextColor(m3.onSurfaceVariant)
+            setPadding(0, m3.dp(2), 0, 0)
+        }
+        col.addView(title)
+        col.addView(meta)
+        card.addView(col, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        val cmdParts = session.command.split(" ").filter { it.isNotEmpty() }
+        val openWinId = WaylandBridge.findWindowIdForApp(cmdParts, session.label)
+        if (openWinId != null) {
+            val openBtn = m3.makePillButton(
+                this,
+                "Open",
+                m3.primaryContainer,
+                m3.onPrimaryContainer,
+                padH = 14,
+                padV = 9,
+                textSp = 12f
+            ) {
+                WaylandBridge.bringWindowToFront(this, openWinId)
+            }
+            card.addView(openBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                rightMargin = m3.dp(8)
+            })
+        }
+
+        val killBtn = m3.makePillButton(
+            this,
+            "Kill",
+            m3.errorContainer,
+            m3.onErrorContainer,
+            padH = 16,
+            padV = 9,
+            textSp = 12f
+        ) {
+            LinuxSessionService.stopSession(this, session.id)
+            appendLog("Terminated session #${session.id} (${session.label}).")
+        }
+        card.addView(killBtn)
+
+        card.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = m3.dp(10) }
+        return card
+    }
+
+    // -------------------------------------------------------------------------
+    // TAB 4: SYSTEM (Runtime, GPU Turnip, Android Storage, Distro, Logs)
+    // -------------------------------------------------------------------------
+    private fun renderSystemTab() {
+        val rootfs = rootfsManager.rootfsDirFor(selectedMode)
+        val hasTurnip = DeviceProfile.findTurnipIcd(rootfs) != null
+
+        // Runtime Mode Card
+        pageContent.addView(m3.makeSectionTitle(this, "EXECUTION RUNTIME"))
+        val rtCard = m3.makeCard(this, m3.surfaceContainer, radiusDp = 24f, padH = 18, padV = 16)
+        rtCard.addView(
+            m3.makeSegmentedToggle(
+                this,
+                listOf(
+                    "Rootless (unotify)" to (selectedMode == ExecutionMode.ROOTLESS),
+                    "Root (chroot)" to (selectedMode == ExecutionMode.ROOT)
+                )
+            ) { idx ->
+                selectedMode = if (idx == 0) ExecutionMode.ROOTLESS else ExecutionMode.ROOT
+                renderCurrentTab()
+            }
+        )
+        val rtDesc = TextView(this).apply {
+            text = when (selectedMode) {
+                ExecutionMode.ROOT -> "KernelSU / su chroot with full apt/dpkg, Turnip GPU, and isolated mounts."
+                ExecutionMode.ROOTLESS -> "Zero-root seccomp_unotify VFS virtualization — works on any stock Android."
+            }
+            textSize = 12f
+            setTextColor(m3.onSurfaceVariant)
+            setPadding(m3.dp(4), m3.dp(10), m3.dp(4), 0)
+        }
+        rtCard.addView(rtDesc)
+        pageContent.addView(rtCard)
+
+        // Hardware & Storage Card
+        pageContent.addView(m3.makeSectionTitle(this, "HARDWARE & STORAGE"))
+        val hwCard = m3.makeCard(this, m3.surfaceContainer, radiusDp = 24f, padH = 18, padV = 16)
+
+        // GPU row
+        val gpuRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val gpuTextCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        gpuTextCol.addView(TextView(this).apply {
+            text = "Vulkan Turnip GPU Acceleration"
+            textSize = 14.5f
+            setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
+            setTextColor(m3.onSurface)
+        })
+        gpuTextCol.addView(TextView(this).apply {
+            text = when {
+                hasTurnip && turnipEnabled -> "Active · Adreno KGSL Vulkan 1.4 + Zink"
+                hasTurnip -> "Installed (paused — using software renderer)"
+                else -> "Not installed yet — tap Install in Store"
+            }
+            textSize = 12f
+            setTextColor(m3.onSurfaceVariant)
+        })
+        val gpuBtn = if (hasTurnip) {
+            m3.makePillButton(
+                this,
+                if (turnipEnabled) "Enabled" else "Off",
+                if (turnipEnabled) m3.tertiaryContainer else m3.surfaceContainerHigh,
+                if (turnipEnabled) m3.onTertiaryContainer else m3.onSurfaceVariant,
+                padH = 16,
+                padV = 9,
+                textSp = 12f
+            ) {
+                turnipEnabled = !turnipEnabled
+                renderCurrentTab()
+            }
+        } else {
+            m3.makePillButton(this, "Install", m3.primary, m3.onPrimary, padH = 16, padV = 9, textSp = 12f) {
+                AppCatalog.findById("turnip-kgsl")?.let { installCatalogApp(it) }
+            }
+        }
+        gpuRow.addView(gpuTextCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        gpuRow.addView(gpuBtn)
+        hwCard.addView(gpuRow)
+
+        hwCard.addView(m3.makeDivider(this))
+
+        // Android Storage row
+        val storTitle = TextView(this).apply {
+            text = "Android Shared Storage (/mnt/android)"
+            textSize = 14.5f
+            setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
+            setTextColor(m3.onSurface)
+            setPadding(0, 0, 0, m3.dp(8))
+        }
+        hwCard.addView(storTitle)
+        hwCard.addView(
+            m3.makeSegmentedToggle(
+                this,
+                listOf(
+                    "Off" to (selectedStorageMode == StorageShareMode.OFF),
+                    "Read-Only" to (selectedStorageMode == StorageShareMode.READ_ONLY),
+                    "Read-Write" to (selectedStorageMode == StorageShareMode.READ_WRITE)
+                )
+            ) { idx ->
+                when (idx) {
+                    0 -> {
+                        selectedStorageMode = StorageShareMode.OFF
+                        renderCurrentTab()
+                    }
+                    1 -> {
+                        selectedStorageMode = StorageShareMode.READ_ONLY
+                        renderCurrentTab()
+                    }
+                    2 -> confirmEnableRwStorage()
+                }
+            }
+        )
+
+        hwCard.addView(m3.makeDivider(this))
+
+        // Optional floating keyboard button (iDroid-style: off by default so nothing blocks the window)
+        val kbRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val kbCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        kbCol.addView(TextView(this).apply {
+            text = "Floating Keyboard Button (⌨)"
+            textSize = 14.5f
+            setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
+            setTextColor(m3.onSurface)
+        })
+        kbCol.addView(TextView(this).apply {
+            text = "Show a corner ⌨ button in Linux windows (always available in top pull-down bar)"
+            textSize = 12f
+            setTextColor(m3.onSurfaceVariant)
+        })
+        val kbToggle = m3.makePillButton(
+            this,
+            if (showFloatingKbButton) "On" else "Off",
+            if (showFloatingKbButton) m3.tertiaryContainer else m3.surfaceContainerHigh,
+            if (showFloatingKbButton) m3.onTertiaryContainer else m3.onSurfaceVariant,
+            padH = 16,
+            padV = 9,
+            textSp = 12f
+        ) {
+            showFloatingKbButton = !showFloatingKbButton
+            uiPrefs.edit().putBoolean(WaylandWindowActivity.PREF_FLOATING_KB_BTN, showFloatingKbButton).apply()
+            renderCurrentTab()
+        }
+        kbRow.addView(kbCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        kbRow.addView(kbToggle)
+        hwCard.addView(kbRow)
+
+        pageContent.addView(hwCard)
+
+        // Distro Management Card
+        pageContent.addView(m3.makeSectionTitle(this, "LINUX ENVIRONMENT"))
+        val distroCard = m3.makeCard(this, m3.surfaceContainer, radiusDp = 24f, padH = 18, padV = 16)
+        val installed = rootfsManager.isInstalled(selectedMode)
+        val distroLabel = if (installed) AppCatalog.detectDistro(rootfs).label else "None installed"
+        distroCard.addView(TextView(this).apply {
+            text = "Current (${selectedMode.cliValue}): $distroLabel"
+            textSize = 14f
+            setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
+            setTextColor(m3.onSurface)
+            setPadding(0, 0, 0, m3.dp(12))
+        })
+        val distroBtns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val debReinstall = m3.makePillButton(
+            this,
+            "Debian Testing",
+            m3.primaryContainer,
+            m3.onPrimaryContainer,
+            padH = 14,
+            padV = 11,
+            textSp = 12f
+        ) { confirmReinstall(DistroPreset.DEBIAN_TESTING) }
+        val alpReinstall = m3.makePillButton(
+            this,
+            "Alpine 3.21",
+            m3.secondaryContainer,
+            m3.onSecondaryContainer,
+            padH = 14,
+            padV = 11,
+            textSp = 12f
+        ) { confirmReinstall(DistroPreset.ALPINE_FOOT) }
+        distroBtns.addView(debReinstall, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+            rightMargin = m3.dp(8)
+        })
+        distroBtns.addView(alpReinstall, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        distroCard.addView(distroBtns)
+        pageContent.addView(distroCard)
+
+        // Diagnostics & Activity Log Card
+        pageContent.addView(m3.makeSectionTitle(this, "DIAGNOSTICS LOG"))
+        val logCard = m3.makeCard(this, m3.surfaceContainerLow, radiusDp = 22f, padH = 16, padV = 14)
+        val logTv = TextView(this).apply {
+            typeface = Typeface.MONOSPACE
+            textSize = 10.5f
+            setTextColor(m3.onTertiaryContainer)
+            text = if (logLines.isEmpty()) "No log messages yet." else logLines.takeLast(40).joinToString("\n")
+        }
+        logCard.addView(logTv)
+        pageContent.addView(logCard)
+    }
+
+    private fun confirmEnableRwStorage() {
+        AlertDialog.Builder(this)
+            .setTitle("Enable Read-Write /mnt/android?")
+            .setMessage("Linux apps will be able to modify or delete files in your Android storage (Downloads, DCIM, Documents).")
+            .setPositiveButton("Enable Read-Write") { _, _ ->
+                selectedStorageMode = StorageShareMode.READ_WRITE
+                renderCurrentTab()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun confirmReinstall(preset: DistroPreset) {
+        if (!rootfsManager.isInstalled(selectedMode)) {
+            startBootstrap(preset)
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Replace ${selectedMode.cliValue} rootfs?")
+            .setMessage("This will replace the current ${selectedMode.cliValue} environment with ${preset.displayName}.")
+            .setPositiveButton("Install") { _, _ -> startBootstrap(preset) }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun refreshDeviceProfile() {
+        Thread {
+            val st = launcher.checkRootStatus()
+            rootStatus = st
+            val profile = DeviceProfile.probe(this, st)
+            deviceProfile = profile
+            Log.i(TAG, "ROOT_STATUS=$st PROFILE=${profile.summaryBadge()}")
+            runOnUiThread {
+                updateTopChrome()
+            }
+        }.start()
+    }
+
+    private fun handleIntentExtras(intent: Intent?) {
+        val modeStr = intent?.getStringExtra("mode")
+        if (modeStr == ExecutionMode.ROOT.cliValue) {
+            selectedMode = ExecutionMode.ROOT
+        } else if (modeStr == ExecutionMode.ROOTLESS.cliValue) {
+            selectedMode = ExecutionMode.ROOTLESS
+        }
+        intent?.getStringExtra("input")?.let { selectedInputMode = InputMode.fromCli(it) }
+        intent?.getStringExtra("storage")?.let { selectedStorageMode = StorageShareMode.fromCli(it) }
+        if (intent?.hasExtra("turnip") == true) {
+            turnipEnabled = intent.getBooleanExtra("turnip", true)
+        }
+        intent?.getStringExtra("tab")?.let { tabId ->
+            NavTab.values().firstOrNull { it.id == tabId }?.let { currentTab = it }
+        }
+        rebuildBottomNav()
+        renderCurrentTab()
+
+        val action = intent?.getStringExtra("action") ?: return
+        val explicitRootfs = intent.getStringExtra("rootfs")?.let { File(it) }
+        when (action) {
+            "bootstrap" -> {
+                val presetName = intent.getStringExtra("preset") ?: DistroPreset.DEBIAN_TESTING.id
+                val preset = if (presetName == DistroPreset.ALPINE_FOOT.id) {
+                    DistroPreset.ALPINE_FOOT
+                } else {
+                    DistroPreset.DEBIAN_TESTING
+                }
+                startBootstrap(preset, autoLaunchFirstApp = intent.getBooleanExtra("autolaunch", false))
+            }
+            "install_app" -> {
+                val appId = intent.getStringExtra("app_id") ?: return
+                AppCatalog.findById(appId)?.let { installCatalogApp(it) }
+            }
+            "selftest" -> {
+                val rootfs = explicitRootfs ?: rootfsManager.rootfsDirFor(selectedMode)
+                runCliSelfTest(rootfs, intent.getStringExtra("cmd"))
+            }
+            "gui" -> {
+                val rootfs = explicitRootfs ?: rootfsManager.rootfsDirFor(selectedMode)
+                val cmdStr = intent.getStringExtra("cmd") ?: "/usr/bin/foot /bin/bash"
+                val cmd = cmdStr.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+                launchDesktopCommand(cmd, rootfsOverride = rootfs)
+            }
+        }
+    }
+
+    private fun showBusy(title: String, percent: Int? = null) {
+        runOnUiThread {
+            busyBanner.visibility = View.VISIBLE
+            busyTitle.text = if (percent != null) "$percent% · $title" else title
+            if (percent == null) {
+                busyBar.isIndeterminate = true
+            } else {
+                busyBar.isIndeterminate = false
+                busyBar.progress = percent
+            }
+        }
+    }
+
+    private fun hideBusy() {
+        runOnUiThread {
+            busyBanner.visibility = View.GONE
+        }
+    }
+
+    private fun startBootstrap(preset: DistroPreset, autoLaunchFirstApp: Boolean = false) {
+        if (installing) return
+        installing = true
+        showBusy("Preparing ${preset.displayName}…", 0)
+        appendLog("=== Installing ${preset.displayName} (${selectedMode.cliValue}) ===")
+
+        Thread {
+            try {
+                val dir = rootfsManager.installPreset(selectedMode, preset) { prog ->
+                    Log.i(TAG, "[bootstrap ${prog.percent}%] ${prog.message}")
+                    showBusy(prog.message, prog.percent)
+                }
+                Log.i(TAG, "BOOTSTRAP_OK rootfs=${dir.absolutePath}")
+                appendLog("Installed rootfs at ${dir.absolutePath}")
+                runOnUiThread {
+                    installing = false
+                    hideBusy()
+                    currentTab = NavTab.APPS
+                    rebuildBottomNav()
+                    renderCurrentTab()
+                    if (autoLaunchFirstApp) {
+                        DesktopEntryParser.scanApps(dir).firstOrNull()?.let {
+                            launchDesktopCommand(it.execArgs, dir, it.name)
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.e(TAG, "BOOTSTRAP_FAILED", t)
+                appendLog("Setup failed: ${t.javaClass.simpleName}: ${t.message}")
+                runOnUiThread {
+                    installing = false
+                    hideBusy()
+                    renderCurrentTab()
+                }
+            }
+        }.start()
+    }
+
+    private fun installCatalogApp(app: CatalogApp) {
+        val rootfs = rootfsManager.rootfsDirFor(selectedMode)
+        val distro = AppCatalog.detectDistro(rootfs)
+        val packages = AppCatalog.packagesFor(distro, app)
+        if (packages.isEmpty()) return
+        installPackagesInternal(app.id, app.name, packages, isTurnip = app.id == "turnip-kgsl", isFoot = app.id == "foot")
+    }
+
+    private fun installRawPackages(label: String, packages: List<String>) {
+        installPackagesInternal("custom:$label", label, packages, isTurnip = false, isFoot = "foot" in packages)
+    }
+
+    private fun installPackagesInternal(
+        pkgId: String,
+        displayName: String,
+        packages: List<String>,
+        isTurnip: Boolean,
+        isFoot: Boolean
+    ) {
+        if (installingPkgId != null) return
+        val mode = selectedMode
+        val rootfs = rootfsManager.rootfsDirFor(mode)
+        if (!rootfsManager.isInstalled(mode)) return
+        val distro = AppCatalog.detectDistro(rootfs)
+
+        installingPkgId = pkgId
+        showBusy("Installing $displayName via ${distro.pkgManagerName}…", null)
+        renderCurrentTab()
+        appendLog("=== Installing $displayName [${packages.joinToString(", ")}] ===")
+
+        Thread {
+            try {
+                var succeeded = false
+                val shellCmd = AppCatalog.buildShellInstallCommand(distro, packages)
+                val proc = launcher.buildProcessBuilder(
+                    mode = mode,
+                    rootfs = rootfs,
+                    guestCommand = listOf("/bin/sh", "-c", shellCmd),
+                    enableWayland = false,
+                    verbose = false,
+                    storageShare = StorageShareMode.OFF
+                ).start()
+
+                BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
+                    var line: String?
+                    while (reader.readLine().also { line = it } != null) {
+                        val l = line ?: continue
+                        Log.i(TAG, "[pkg:$pkgId] $l")
+                        appendLog(l)
+                    }
+                }
+                val exitCode = proc.waitFor()
+                if (exitCode == 0) {
+                    succeeded = true
+                } else if (mode == ExecutionMode.ROOTLESS && distro == DistroKind.ALPINE) {
+                    rootfsManager.installAlpinePackages(rootfs, packages) { prog ->
+                        showBusy(prog.message, prog.percent)
+                    }
+                    succeeded = true
+                }
+
+                if (succeeded) {
+                    if (isTurnip) {
+                        rootfsManager.installTurnipKgsl(rootfs, launcher.nativeLibDir) { prog ->
+                            Log.i(TAG, "[turnip ${prog.percent}%] ${prog.message}")
+                            showBusy(prog.message, prog.percent)
+                        }
+                    }
+                    if (isFoot) {
+                        rootfsManager.writeFootDefaults(rootfs, isDebian = distro == DistroKind.DEBIAN)
+                    }
+                    Log.i(TAG, "PKG_INSTALL_OK app=$pkgId mode=${mode.cliValue} distro=${distro.name}")
+                    appendLog("Installed $displayName successfully!")
+                } else {
+                    Log.e(TAG, "PKG_INSTALL_FAILED app=$pkgId exit=$exitCode")
+                    appendLog("Install failed (exit=$exitCode).")
+                }
+
+                runOnUiThread {
+                    installingPkgId = null
+                    hideBusy()
+                    renderCurrentTab()
+                }
+            } catch (t: Throwable) {
+                Log.e(TAG, "PKG_INSTALL_ERROR app=$pkgId", t)
+                appendLog("Install error: ${t.message}")
+                runOnUiThread {
+                    installingPkgId = null
+                    hideBusy()
+                    renderCurrentTab()
+                }
+            }
+        }.start()
+    }
+
+    private fun launchDesktopCommand(
+        command: List<String>,
+        rootfsOverride: File? = null,
+        label: String? = null,
+        inputModeOverride: InputMode = selectedInputMode
+    ) {
+        if (command.isEmpty()) return
+        // If this app already has a live Wayland window open (e.g. Firefox or mpv after
+        // returning to Home), bring that existing window straight to the foreground instead
+        // of spawning a conflicting duplicate instance.
+        val existingWindowId = WaylandBridge.findWindowIdForApp(command, label)
+        if (existingWindowId != null && WaylandBridge.bringWindowToFront(this, existingWindowId)) {
+            appendLog("Switched to active window #$existingWindowId (${label ?: command.first()}).")
+            return
+        }
+        val rootfs = rootfsOverride ?: rootfsManager.rootfsDirFor(selectedMode)
+        if (!rootfs.isDirectory) {
+            appendLog("Rootfs not installed at ${rootfs.absolutePath}")
+            return
+        }
+        val dm = resources.displayMetrics
+        appendLog("Launching [${inputModeOverride.label}]: ${command.joinToString(" ")}")
+        LinuxSessionService.launchApp(
+            context = this,
+            mode = selectedMode,
+            inputMode = inputModeOverride,
+            rootfs = rootfs,
+            command = command,
+            screenWidth = dm.widthPixels,
+            screenHeight = dm.heightPixels,
+            label = label,
+            storageShare = selectedStorageMode,
+            enableTurnip = turnipEnabled
+        )
+    }
+
+    private fun runCliSelfTest(rootfs: File, cmdOverride: String? = null) {
+        val shellCmd = cmdOverride ?: "ls /etc && cat /etc/os-release"
+        appendLog("=== CLI test (${selectedMode.cliValue}): $shellCmd ===")
+        Thread {
+            try {
+                val res = launcher.runBlocking(
+                    mode = selectedMode,
+                    rootfs = rootfs,
+                    guestCommand = listOf("/bin/sh", "-c", shellCmd),
+                    enableWayland = false,
+                    verbose = true,
+                    storageShare = selectedStorageMode,
+                    enableTurnip = turnipEnabled
+                )
+                Log.i(TAG, "SELFTEST exit=${res.exitCode}\n${res.output}")
+                appendLog("exit=${res.exitCode}\n${res.output}")
+            } catch (t: Throwable) {
+                Log.e(TAG, "SELFTEST exception", t)
+                appendLog("ERROR: ${t.message}")
+            }
+        }.start()
+    }
+
+    private fun appendLog(msg: String) {
+        synchronized(logLines) {
+            for (line in msg.lines()) {
+                if (line.isNotEmpty()) logLines.add(line)
+            }
+            while (logLines.size > 200) logLines.removeAt(0)
+        }
+        if (currentTab == NavTab.SYSTEM) {
+            runOnUiThread { renderCurrentTab() }
+        }
+    }
+}

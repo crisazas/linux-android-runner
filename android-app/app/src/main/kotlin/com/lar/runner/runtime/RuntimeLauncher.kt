@@ -1,0 +1,309 @@
+package com.lar.runner.runtime
+
+import android.content.Context
+import android.util.Log
+import com.lar.runner.wayland.WaylandBridge
+import java.io.BufferedReader
+import java.io.File
+import java.io.InputStreamReader
+
+enum class ExecutionMode(val cliValue: String) {
+    ROOTLESS("rootless"),
+    ROOT("root")
+}
+
+enum class RootStatus {
+    GRANTED,
+    SU_PRESENT_NOT_GRANTED,
+    UNAVAILABLE
+}
+
+data class CommandResult(val exitCode: Int, val output: String)
+
+class RuntimeLauncher(private val context: Context) {
+    companion object {
+        private const val TAG = "RuntimeLauncher"
+    }
+
+    val nativeLibDir: File
+        get() = File(context.applicationInfo.nativeLibraryDir)
+
+    val coreRuntimeBin: File
+        get() = File(nativeLibDir, "libcore_runtime.so")
+
+    val execShimSo: File
+        get() = File(nativeLibDir, "liblar_exec_shim.so")
+
+    val vaapiDriverSo: File
+        get() = File(nativeLibDir, "liblar_vaapi_drv.so")
+
+    val defaultRootfsDir: File
+        get() = File(context.filesDir, "rootfs")
+
+    val waylandRunDir: File
+        get() = File(context.filesDir, "run").apply { mkdirs() }
+
+    /**
+     * Stages the universal libc-free VA-API driver (`lar_drv_video.so`) into the shared
+     * app runtime directory (`/run/lar` in Root Mode, `<runDir>` in Rootless Mode) so
+     * `LIBVA_DRIVER_NAME=lar` works across every Linux distro without mutating `/usr/lib`.
+     */
+    fun ensureVaapiDriverStaged(): Boolean {
+        val src = vaapiDriverSo
+        if (!src.isFile) return false
+        val dst = File(waylandRunDir, "lar_drv_video.so")
+        return try {
+            val srcBytes = src.readBytes()
+            val needsCopy = !dst.isFile ||
+                dst.length() != srcBytes.size.toLong() ||
+                !dst.readBytes().contentEquals(srcBytes)
+            if (needsCopy) {
+                val tmp = File(waylandRunDir, "lar_drv_video.so.tmp")
+                tmp.writeBytes(srcBytes)
+                tmp.setReadable(true, false)
+                tmp.setExecutable(true, false)
+                if (!tmp.renameTo(dst)) {
+                    dst.delete()
+                    tmp.renameTo(dst)
+                }
+            }
+            dst.setReadable(true, false)
+            dst.setExecutable(true, false)
+            true
+        } catch (t: Throwable) {
+            Log.w(TAG, "Failed to stage VA-API driver: ${t.message}")
+            false
+        }
+    }
+
+    fun findSuBinary(): File? {
+        val candidates = listOf(
+            "/system/bin/su",
+            "/system/xbin/su",
+            "/sbin/su",
+            "/debug_ramdisk/su",
+            "/su/bin/su"
+        )
+        return candidates.map { File(it) }.firstOrNull { it.exists() }
+    }
+
+    fun isRootAvailable(): Boolean = findSuBinary() != null
+
+    fun checkRootStatus(): RootStatus {
+        val su = findSuBinary() ?: return RootStatus.UNAVAILABLE
+        return try {
+            val proc = ProcessBuilder(su.absolutePath, "-c", "id")
+                .redirectErrorStream(true)
+                .start()
+            val out = proc.inputStream.bufferedReader().readText()
+            val code = proc.waitFor()
+            if (code == 0 && out.contains("uid=0")) {
+                RootStatus.GRANTED
+            } else {
+                RootStatus.SU_PRESENT_NOT_GRANTED
+            }
+        } catch (_: Throwable) {
+            RootStatus.SU_PRESENT_NOT_GRANTED
+        }
+    }
+
+    fun buildProcessBuilder(
+        mode: ExecutionMode,
+        rootfs: File,
+        guestCommand: List<String>,
+        enableWayland: Boolean,
+        verbose: Boolean = false,
+        storageShare: StorageShareMode = StorageShareMode.READ_ONLY,
+        enableTurnip: Boolean = true
+    ): ProcessBuilder {
+        require(coreRuntimeBin.exists()) {
+            "Missing native runtime binary: ${coreRuntimeBin.absolutePath}"
+        }
+
+        val args = mutableListOf<String>()
+        if (mode == ExecutionMode.ROOT) {
+            val suPath = findSuBinary()?.absolutePath ?: "su"
+            // --mount-master (supported by both KernelSU and Magisk) enters the global
+            // mount namespace before core-runtime immediately isolates with unshare(CLONE_NEWNS).
+            args += listOf(suPath, "--mount-master", "-c")
+            val inner = buildCoreRuntimeArgs(
+                mode, rootfs, guestCommand, enableWayland, verbose, storageShare, enableTurnip
+            ).joinToString(" ") { shellQuote(it) }
+            args += inner
+        } else {
+            args += buildCoreRuntimeArgs(
+                mode, rootfs, guestCommand, enableWayland, verbose, storageShare, enableTurnip
+            )
+        }
+
+        Log.i(TAG, "Launching (${mode.cliValue}): ${args.joinToString(" ")}")
+        return ProcessBuilder(args).redirectErrorStream(true)
+    }
+
+    private fun buildCoreRuntimeArgs(
+        mode: ExecutionMode,
+        rootfs: File,
+        guestCommand: List<String>,
+        enableWayland: Boolean,
+        verbose: Boolean,
+        storageShare: StorageShareMode,
+        enableTurnip: Boolean
+    ): List<String> {
+        val args = mutableListOf(coreRuntimeBin.absolutePath)
+        if (verbose) args += "-v"
+        args += listOf("--mode", mode.cliValue)
+        args += listOf("--rootfs", rootfs.absolutePath)
+
+        if (mode == ExecutionMode.ROOTLESS && execShimSo.exists()) {
+            args += listOf("--exec-shim", execShimSo.absolutePath)
+        }
+
+        if (storageShare != StorageShareMode.OFF) {
+            val hostStorage = DeviceProfile.resolveHostAndroidStorage(mode)
+            if (hostStorage != null) {
+                val roSuffix = if (storageShare == StorageShareMode.READ_ONLY) ":ro" else ""
+                args += listOf("--bind", "${hostStorage.absolutePath}:/mnt/android$roSuffix")
+            }
+        }
+
+        val runDir = waylandRunDir.absolutePath
+        val vaapiStaged = ensureVaapiDriverStaged()
+        val guestRunDir = if (mode == ExecutionMode.ROOTLESS) runDir else "/run/lar"
+
+        if (enableWayland) {
+            if (mode == ExecutionMode.ROOTLESS) {
+                // Same-path bind/passthrough so guest AF_UNIX connect() hits the Wayland,
+                // AAudio, and VPU sockets directly at native kernel speed under Android SELinux.
+                args += listOf("--bind", "$runDir:$runDir")
+                args += listOf("--env", "XDG_RUNTIME_DIR=$runDir")
+                args += listOf("--env", "LAR_AUDIO_SOCKET=$runDir/audio-pcm")
+            } else {
+                args += listOf("--bind", "$runDir:/run/lar")
+                args += listOf("--env", "XDG_RUNTIME_DIR=/run/lar")
+                args += listOf("--env", "LAR_AUDIO_SOCKET=/run/lar/audio-pcm")
+                args += listOf("--env", "PULSE_SERVER=unix:/run/lar/pulse-native")
+            }
+            args += listOf("--env", "WAYLAND_DISPLAY=wayland-0")
+            if (vaapiStaged) {
+                args += listOf("--env", "LIBVA_DRIVER_NAME=lar")
+                args += listOf("--env", "LIBVA_DRIVERS_PATH=$guestRunDir")
+                args += listOf("--env", "LAR_VPU_SOCKET=$guestRunDir/vpu-codec")
+            }
+            for ((k, v) in DeviceProfile.universalGuestEnv(rootfs, enableTurnip, guestCommand)) {
+                args += listOf("--env", "$k=$v")
+            }
+        } else {
+            // Bind runtime dir for CLI tools too so `vainfo` and `ffmpeg -hwaccel vaapi` work
+            // whenever the VPU bridge is running.
+            if (vaapiStaged) {
+                args += listOf("--bind", "$runDir:$guestRunDir")
+                args += listOf("--env", "LIBVA_DRIVER_NAME=lar")
+                args += listOf("--env", "LIBVA_DRIVERS_PATH=$guestRunDir")
+                args += listOf("--env", "LAR_VPU_SOCKET=$guestRunDir/vpu-codec")
+            }
+            // CLI commands still need GLIBC_TUNABLES to avoid SYS_rseq SIGSYS under Zygote,
+            // plus Turnip env if installed so `vulkaninfo` works from CLI tests too.
+            for ((k, v) in DeviceProfile.universalGuestEnv(rootfs, enableTurnip, guestCommand)) {
+                args += listOf("--env", "$k=$v")
+            }
+        }
+
+        args += "--"
+        args += guestCommand
+        return args
+    }
+
+    fun runBlocking(
+        mode: ExecutionMode,
+        rootfs: File,
+        guestCommand: List<String>,
+        enableWayland: Boolean = false,
+        verbose: Boolean = true,
+        storageShare: StorageShareMode = StorageShareMode.READ_ONLY,
+        enableTurnip: Boolean = true
+    ): CommandResult {
+        val proc = buildProcessBuilder(
+            mode, rootfs, guestCommand, enableWayland, verbose, storageShare, enableTurnip
+        ).start()
+        val sb = StringBuilder()
+        BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
+            var line: String?
+            while (reader.readLine().also { line = it } != null) {
+                sb.append(line).append('\n')
+            }
+        }
+        val code = proc.waitFor()
+        return CommandResult(code, sb.toString())
+    }
+
+    fun launchGuiAsync(
+        mode: ExecutionMode,
+        rootfs: File,
+        guestCommand: List<String>,
+        screenWidth: Int,
+        screenHeight: Int,
+        storageShare: StorageShareMode = StorageShareMode.READ_ONLY,
+        enableTurnip: Boolean = true,
+        onLog: (String) -> Unit
+    ): Process {
+        WaylandBridge.ensureStarted(context, screenWidth, screenHeight)
+        val rootfsMgr = com.lar.runner.rootfs.RootfsManager(context)
+        rootfsMgr.ensureAudioConfig(rootfs)
+        rootfsMgr.ensureMediaConfig(rootfs)
+        // Auto-start PulseAudio daemon routed to Android AAudio if installed in the rootfs.
+        val pulseBin = File(rootfs, "usr/bin/pulseaudio")
+        val pulseSock = File(waylandRunDir, "pulse-native")
+        if (mode == ExecutionMode.ROOT && pulseBin.isFile && !pulseSock.exists()) {
+            try {
+                val devNull = File("/dev/null")
+                val paProc = buildProcessBuilder(
+                    mode = mode,
+                    rootfs = rootfs,
+                    guestCommand = listOf(
+                        "/usr/bin/pulseaudio",
+                        "--system=false",
+                        "--disallow-exit",
+                        "--exit-idle-time=-1",
+                        "--daemonize=yes",
+                        "-n",
+                        "-F",
+                        "/etc/pulse/lar.pa"
+                    ),
+                    enableWayland = true,
+                    verbose = false,
+                    storageShare = StorageShareMode.OFF,
+                    enableTurnip = false
+                )
+                    .redirectOutput(ProcessBuilder.Redirect.to(devNull))
+                    .redirectError(ProcessBuilder.Redirect.to(devNull))
+                    .start()
+                paProc.waitFor(1500L, java.util.concurrent.TimeUnit.MILLISECONDS)
+            } catch (t: Throwable) {
+                Log.w(TAG, "PulseAudio auto-start skipped: ${t.message}")
+            }
+        }
+        val proc = buildProcessBuilder(
+            mode, rootfs, guestCommand, enableWayland = true, verbose = false,
+            storageShare = storageShare, enableTurnip = enableTurnip
+        ).start()
+        Thread {
+            try {
+                BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
+                    var line: String?
+                    while (reader.readLine().also { line = it } != null) {
+                        Log.i(TAG, "[guest] $line")
+                        onLog("[guest] $line")
+                    }
+                }
+                val code = proc.waitFor()
+                Log.i(TAG, "[guest] exited with code $code")
+                onLog("[guest] exited with code $code")
+            } catch (t: Throwable) {
+                onLog("[guest] error: ${t.message}")
+            }
+        }.start()
+        return proc
+    }
+
+    private fun shellQuote(s: String): String = "'" + s.replace("'", "'\"'\"'") + "'"
+}

@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+NDK_CLANG="${NDK_CLANG:-/home/console/Android/Sdk/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang}"
+JNI_DIR="${REPO_ROOT}/android-app/app/src/main/jniLibs/arm64-v8a"
+JAVA_HOME_21="/usr/lib/jvm/java-21-openjdk-amd64"
+
+if [[ -d "${JAVA_HOME_21}" ]]; then
+  export JAVA_HOME="${JAVA_HOME_21}"
+fi
+
+echo "[build-android] 1/4 Building aarch64 liblar_exec_shim.so..."
+"${REPO_ROOT}/scripts/build-shim.sh" aarch64
+
+echo "[build-android] 2/4 Building aarch64-linux-android core-runtime..."
+CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${NDK_CLANG}" \
+  cargo build --release --target aarch64-linux-android \
+  --manifest-path "${REPO_ROOT}/core-runtime/Cargo.toml"
+
+echo "[build-android] 3/4 Building aarch64-linux-android wayland-bridge..."
+CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${NDK_CLANG}" \
+  cargo build --release --target aarch64-linux-android \
+  --manifest-path "${REPO_ROOT}/wayland-bridge/Cargo.toml"
+
+mkdir -p "${JNI_DIR}"
+cp "${REPO_ROOT}/core-runtime/target/aarch64-linux-android/release/core-runtime" "${JNI_DIR}/libcore_runtime.so"
+cp "${REPO_ROOT}/core-runtime/target/aarch64-linux-android/release/liblar_exec_shim.so" "${JNI_DIR}/liblar_exec_shim.so"
+cp "${REPO_ROOT}/core-runtime/target/aarch64-linux-android/release/liblar_spirv_stub.so" "${JNI_DIR}/liblar_spirv_stub.so"
+cp "${REPO_ROOT}/core-runtime/target/aarch64-linux-android/release/liblar_vaapi_drv.so" "${JNI_DIR}/liblar_vaapi_drv.so"
+cp "${REPO_ROOT}/wayland-bridge/target/aarch64-linux-android/release/libwayland_bridge.so" "${JNI_DIR}/libwayland_bridge.so"
+
+echo "[build-android] Staged jniLibs/arm64-v8a:"
+ls -lh "${JNI_DIR}"
+
+echo "[build-android] 4/4 Assembling Android debug APK..."
+GRADLE_BIN="$(find "${HOME}/.gradle/wrapper/dists/gradle-9.8.0-bin" "${HOME}/.gradle/wrapper/dists/gradle-9.7.1-bin" -path '*/bin/gradle' -type f 2>/dev/null | head -n 1 || true)"
+if [[ -z "${GRADLE_BIN}" ]]; then
+  GRADLE_BIN="$(command -v gradle || true)"
+fi
+if [[ -z "${GRADLE_BIN}" ]]; then
+  echo "ERROR: Could not find gradle binary (expected cached gradle-8.14.5-bin or gradle on PATH)" >&2
+  exit 1
+fi
+
+(cd "${REPO_ROOT}/android-app" && "${GRADLE_BIN}" assembleDebug --no-daemon)
+
+APK="${REPO_ROOT}/android-app/app/build/outputs/apk/debug/app-debug.apk"
+echo "[build-android] Built APK: ${APK} ($(stat -c%s "${APK}") bytes)"

@@ -1,0 +1,8 @@
+[package]
+name = "core-runtime"
+version = "0.1.0"
+edition = "2021"
+description = "Dual-mode (root + rootless seccomp_unotify) Linux container runtime for Android and Linux"
+
+[dependencies]
+libc = "0.2"

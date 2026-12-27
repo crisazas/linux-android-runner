@@ -1,0 +1,15 @@
+[package]
+name = "wayland-bridge"
+version = "0.1.0"
+edition = "2021"
+description = "Embedded Wayland compositor (wl_shm + xdg-shell + input) bridged to Android SurfaceView via JNI/ANativeWindow"
+
+[lib]
+name = "wayland_bridge"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+jni = "0.21"
+libc = "0.2"
+wayland-protocols = { version = "0.32", features = ["server"] }
+wayland-server = "0.31"

@@ -1,0 +1,19 @@
+# Rust
+/core-runtime/target/
+/wayland-bridge/target/
+**/*.rs.bk
+
+# Test artifacts & downloaded rootfs
+/.cache/
+/rootfs-test/
+*.tar.gz
+
+# Android / IDE
+/android-app/.gradle/
+/android-app/build/
+/android-app/app/build/
+/android-app/app/src/main/jniLibs/
+/android-app/local.properties
+.idea/
+*.iml
+.DS_Store
