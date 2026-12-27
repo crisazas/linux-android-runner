@@ -7,12 +7,34 @@ use crate::mem;
 use crate::seccomp::{self, SeccompNotif};
 use crate::syscalls::SupervisorState;
 
-/// Handle `openat(dirfd, pathname, flags, mode)` using `SECCOMP_IOCTL_NOTIF_ADDFD`.
+/// Handle `openat(dirfd, pathname, flags, mode)` using atomic `SECCOMP_ADDFD_FLAG_SEND`.
 pub fn handle_openat(state: &SupervisorState, notif: &SeccompNotif) -> io::Result<()> {
     let dirfd = notif.data.args[0] as i32;
     let path_ptr = notif.data.args[1];
     let flags = notif.data.args[2] as i32;
     let mode = notif.data.args[3] as libc::mode_t;
+    open_impl(state, notif, dirfd, path_ptr, flags, mode)
+}
+
+/// Handle `openat2(dirfd, pathname, how, size)` (used heavily by systemd 255+ / glibc / Rust).
+pub fn handle_openat2(state: &SupervisorState, notif: &SeccompNotif) -> io::Result<()> {
+    let dirfd = notif.data.args[0] as i32;
+    let path_ptr = notif.data.args[1];
+    let how_ptr = notif.data.args[2];
+    let size = notif.data.args[3] as usize;
+    if size < 24 {
+        return seccomp::respond_errno(state.listener_fd, notif.id, libc::EINVAL);
+    }
+    let mut raw = [0u8; 24];
+    if let Err(e) = mem::read_remote_bytes(notif.pid, how_ptr as usize, &mut raw) {
+        return seccomp::respond_errno(
+            state.listener_fd,
+            notif.id,
+            e.raw_os_error().unwrap_or(libc::EFAULT),
+        );
+    }
+    let flags = u64::from_ne_bytes(raw[0..8].try_into().unwrap()) as i32;
+    let mode = u64::from_ne_bytes(raw[8..16].try_into().unwrap()) as libc::mode_t;
     open_impl(state, notif, dirfd, path_ptr, flags, mode)
 }
 
@@ -43,38 +65,70 @@ fn open_impl(
         }
     };
 
-    if !seccomp::notif_id_valid(state.listener_fd, notif.id) {
-        return Ok(());
-    }
-
-    // If the loader itself is opening a host path already inside rootfs (e.g. ld-musl opening
-    // the target binary or shared libraries from --library-path), let it open directly or map cleanly.
-    let raw_as_path = std::path::Path::new(&guest_path);
-    let (host_path, read_only) = if state.vfs.is_inside_rootfs(raw_as_path) {
-        (raw_as_path.to_path_buf(), false)
-    } else {
-        let base_cwd = match state.resolve_dirfd_base(notif.pid, dirfd, &guest_path) {
-            Ok(b) => b,
-            Err(e) => {
-                return seccomp::respond_errno(
-                    state.listener_fd,
-                    notif.id,
-                    e.raw_os_error().unwrap_or(libc::EBADF),
-                );
+    // Redirect `/proc/self/exe` (and `/proc/<pid>/exe`) opens to the virtual guest binary.
+    let (host_path, read_only, is_passthrough) =
+        if let Some(vexe) = state.resolve_proc_exe_target(notif.pid, &guest_path) {
+            match state.vfs.translate("/", &vexe, true) {
+                Ok(t) => (t.host_path, t.read_only, false),
+                Err(e) => {
+                    return seccomp::respond_errno(
+                        state.listener_fd,
+                        notif.id,
+                        e.raw_os_error().unwrap_or(libc::ENOENT),
+                    );
+                }
+            }
+        } else {
+            let raw_as_path = std::path::Path::new(&guest_path);
+            if state.vfs.is_inside_rootfs(raw_as_path) {
+                (raw_as_path.to_path_buf(), false, false)
+            } else {
+                let base_cwd = match state.resolve_dirfd_base(notif.pid, dirfd, &guest_path) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        if state.verbose {
+                            eprintln!(
+                                "[openat] pid={} dirfd={} {:?} resolve_dirfd_base failed: {}",
+                                notif.pid, dirfd, guest_path, e
+                            );
+                        }
+                        return seccomp::respond_errno(
+                            state.listener_fd,
+                            notif.id,
+                            e.raw_os_error().unwrap_or(libc::EBADF),
+                        );
+                    }
+                };
+                let follow_last = (flags & libc::O_NOFOLLOW) == 0;
+                match state.vfs.translate(&base_cwd, &guest_path, follow_last) {
+                    Ok(t) => (t.host_path, t.read_only, t.is_passthrough),
+                    Err(e) => {
+                        return seccomp::respond_errno(
+                            state.listener_fd,
+                            notif.id,
+                            e.raw_os_error().unwrap_or(libc::ENOENT),
+                        );
+                    }
+                }
             }
         };
-        let follow_last = (flags & libc::O_NOFOLLOW) == 0;
-        match state.vfs.translate(&base_cwd, &guest_path, follow_last) {
-            Ok(t) => (t.host_path, t.read_only),
-            Err(e) => {
-                return seccomp::respond_errno(
-                    state.listener_fd,
-                    notif.id,
-                    e.raw_os_error().unwrap_or(libc::ENOENT),
-                );
-            }
-        }
-    };
+
+    // Fast-path native passthrough for kernel virtual filesystems and device nodes
+    // (`/dev/ptmx`, `/dev/pts/*`, `/dev/tty`, `/dev/kgsl-3d0`, `/dev/dma_heap/*`, `/proc/*`, `/sys/*`).
+    // Letting the tracee execute `openat` directly preserves controlling-TTY ownership (PTYs),
+    // `/proc/self/*` semantics, and eliminates supervisor round-trips on GPU/DMA-BUF opens.
+    // Exception: `/dev/dri/renderD128` stays supervised so we can provide a virtual DRM render
+    // node handle for VA-API `AMediaCodec` VPU decoding when Android SELinux denies `/dev/dri/*`.
+    if is_passthrough
+        && !read_only
+        && guest_path.starts_with('/')
+        && guest_path != "/dev/dri/renderD128"
+        && host_path == std::path::Path::new(&guest_path)
+    {
+        return seccomp::respond_continue(state.listener_fd, notif.id);
+    }
+
+    let host_path = state.rewrite_proc_self(notif.pid, host_path);
 
     // Enforce read-only bind mounts.
     let accmode = flags & libc::O_ACCMODE;
@@ -88,10 +142,47 @@ fn open_impl(
     };
 
     let want_cloexec = (flags & libc::O_CLOEXEC) != 0;
-    // Always open with O_CLOEXEC in the supervisor to avoid leaking fds to future children.
-    let sup_flags = flags | libc::O_CLOEXEC;
+    // Linux kernel seccomp_notify_addfd() uses fget() (not fget_raw()), which rejects
+    // O_PATH file descriptors with EBADF. Replace O_PATH with O_RDONLY so systemd/glibc
+    // directory/file opens install cleanly via NOTIF_ADDFD and still work with *at()/fstat().
+    let sup_flags = if (flags & libc::O_PATH) != 0 {
+        (flags & !(libc::O_PATH | libc::O_NOFOLLOW)) | libc::O_RDONLY | libc::O_CLOEXEC
+    } else {
+        flags | libc::O_CLOEXEC
+    };
 
-    let raw_fd: RawFd = unsafe { libc::openat(libc::AT_FDCWD, c_host.as_ptr(), sup_flags, mode as libc::c_uint) };
+    let mut raw_fd: RawFd = unsafe {
+        libc::openat(
+            libc::AT_FDCWD,
+            c_host.as_ptr(),
+            sup_flags,
+            mode as libc::c_uint,
+        )
+    };
+    if raw_fd < 0 && guest_path == "/dev/dri/renderD128" {
+        let errno = io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::ENOENT);
+        if errno == libc::EACCES || errno == libc::ENOENT || errno == libc::EPERM {
+            // Provide a virtual DRM renderD128 handle inside rootfs so libva-drm (`mpv`, `ffmpeg`,
+            // `vainfo`) can initialize `LIBVA_DRIVER_NAME=lar` (AMediaCodec hardware VPU) even when
+            // Android SELinux denies `/dev/dri/renderD128` in Rootless Mode.
+            let vdrm = state.vfs.rootfs().join(".lar_vpu_renderD128");
+            if !vdrm.exists() {
+                let _ = std::fs::write(&vdrm, b"");
+            }
+            if let Ok(c_vdrm) = CString::new(vdrm.as_os_str().as_bytes()) {
+                raw_fd = unsafe {
+                    libc::openat(
+                        libc::AT_FDCWD,
+                        c_vdrm.as_ptr(),
+                        libc::O_RDONLY | libc::O_CLOEXEC,
+                        0,
+                    )
+                };
+            }
+        }
+    }
     if raw_fd < 0 {
         let errno = io::Error::last_os_error()
             .raw_os_error()
@@ -116,23 +207,27 @@ fn open_impl(
         0
     };
 
-    let remote_fd = match seccomp::notif_addfd(state.listener_fd, notif.id, owned.as_raw_fd(), newfd_flags) {
-        Ok(fd) => fd,
+    // Single atomic ioctl installs the fd and completes the syscall (Linux 5.14+).
+    match seccomp::notif_addfd_send(state.listener_fd, notif.id, owned.as_raw_fd(), newfd_flags) {
+        Ok(remote_fd) => {
+            if state.verbose {
+                eprintln!(
+                    "[openat] pid={} {:?} -> {} (remote_fd={})",
+                    notif.pid,
+                    guest_path,
+                    host_path.display(),
+                    remote_fd
+                );
+            }
+            Ok(())
+        }
         Err(e) => {
             let errno = e.raw_os_error().unwrap_or(libc::EIO);
-            return seccomp::respond_errno(state.listener_fd, notif.id, errno);
+            if errno == libc::ENOENT {
+                Ok(())
+            } else {
+                seccomp::respond_errno(state.listener_fd, notif.id, errno)
+            }
         }
-    };
-
-    if state.verbose {
-        eprintln!(
-            "[openat] pid={} {:?} -> {} (remote_fd={})",
-            notif.pid,
-            guest_path,
-            host_path.display(),
-            remote_fd
-        );
     }
-
-    seccomp::respond_value(state.listener_fd, notif.id, remote_fd as i64)
 }

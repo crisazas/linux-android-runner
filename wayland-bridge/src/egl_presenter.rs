@@ -1037,6 +1037,10 @@ mod imp {
             if total_len == 0 {
                 return false;
             }
+            const DMA_BUF_IOCTL_SYNC: libc::c_ulong = 0x4008_6200;
+            const DMA_BUF_SYNC_READ: u64 = 1 << 0;
+            const DMA_BUF_SYNC_START: u64 = 0 << 2;
+            const DMA_BUF_SYNC_END: u64 = 1 << 2;
             let ptr = unsafe {
                 libc::mmap(
                     std::ptr::null_mut(),
@@ -1048,7 +1052,16 @@ mod imp {
                 )
             };
             if ptr == libc::MAP_FAILED {
+                let err = std::io::Error::last_os_error();
+                egl_log(&format!(
+                    "dmabuf mmap FAILED fd={} len={} {}x{} stride={} fmt=0x{:08x} mod=0x{:x} err={}",
+                    info.fd, total_len, info.width, info.height, info.stride, info.drm_format, info.modifier, err
+                ));
                 return false;
+            }
+            let mut sync_start: u64 = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ;
+            unsafe {
+                libc::ioctl(info.fd, DMA_BUF_IOCTL_SYNC as _, &mut sync_start as *mut u64);
             }
             let fmt = match info.drm_format {
                 DRM_FORMAT_ARGB8888 => ShmPixelFormat::Argb8888,
@@ -1072,7 +1085,9 @@ mod imp {
                 None,
                 overlays,
             );
+            let mut sync_end: u64 = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
             unsafe {
+                libc::ioctl(info.fd, DMA_BUF_IOCTL_SYNC as _, &mut sync_end as *mut u64);
                 libc::munmap(ptr, total_len);
             }
             ok

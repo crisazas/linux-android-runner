@@ -543,7 +543,7 @@ class MainActivity : Activity() {
             setTextColor(m3.onSurface)
         }
         val p = TextView(this).apply {
-            text = "Pick a Linux distribution for ${selectedMode.cliValue} mode. Everything downloads and configures automatically — zero terminal setup required."
+            text = "Set up Debian Testing ARM64 for ${selectedMode.cliValue} mode. Everything downloads and configures automatically — zero terminal setup required."
             textSize = 13.5f
             setTextColor(m3.onSurfaceVariant)
             setPadding(0, m3.dp(8), 0, m3.dp(18))
@@ -557,26 +557,11 @@ class MainActivity : Activity() {
             padV = 15,
             textSp = 14f
         ) { startBootstrap(DistroPreset.DEBIAN_TESTING) }
-        val alpBtn = m3.makePillButton(
-            this,
-            "Install Alpine 3.21 + Foot (~16 MB)",
-            m3.secondaryContainer,
-            m3.onSecondaryContainer,
-            padH = 20,
-            padV = 15,
-            textSp = 14f
-        ) { startBootstrap(DistroPreset.ALPINE_FOOT) }
 
         card.addView(h)
         card.addView(p)
         card.addView(
             debBtn,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = m3.dp(10)
-            }
-        )
-        card.addView(
-            alpBtn,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         )
         return card
@@ -1154,26 +1139,14 @@ class MainActivity : Activity() {
         val distroBtns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val debReinstall = m3.makePillButton(
             this,
-            "Debian Testing",
+            if (installed) "Reinstall Debian Testing" else "Install Debian Testing",
             m3.primaryContainer,
             m3.onPrimaryContainer,
             padH = 14,
             padV = 11,
             textSp = 12f
         ) { confirmReinstall(DistroPreset.DEBIAN_TESTING) }
-        val alpReinstall = m3.makePillButton(
-            this,
-            "Alpine 3.21",
-            m3.secondaryContainer,
-            m3.onSecondaryContainer,
-            padH = 14,
-            padV = 11,
-            textSp = 12f
-        ) { confirmReinstall(DistroPreset.ALPINE_FOOT) }
-        distroBtns.addView(debReinstall, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-            rightMargin = m3.dp(8)
-        })
-        distroBtns.addView(alpReinstall, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        distroBtns.addView(debReinstall, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         distroCard.addView(distroBtns)
         pageContent.addView(distroCard)
 

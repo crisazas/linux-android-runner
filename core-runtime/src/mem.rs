@@ -17,8 +17,8 @@ pub fn read_c_string(pid: u32, addr: u64, max_len: usize) -> io::Result<String> 
 
     while out.len() < max_len {
         let page_rem = PAGE_SIZE - (cur % PAGE_SIZE);
-        let chunk_len = page_rem.min(max_len - out.len()).min(256);
-        let mut buf = [0u8; 256];
+        let chunk_len = page_rem.min(max_len - out.len()).min(512);
+        let mut buf = [0u8; 512];
         let n = read_remote_bytes(pid, cur, &mut buf[..chunk_len])?;
         if n == 0 {
             return Err(io::Error::from_raw_os_error(libc::EFAULT));
@@ -32,6 +32,18 @@ pub fn read_c_string(pid: u32, addr: u64, max_len: usize) -> io::Result<String> 
     }
 
     Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG))
+}
+
+pub fn read_u64(pid: u32, addr: u64) -> io::Result<u64> {
+    if addr == 0 {
+        return Err(io::Error::from_raw_os_error(libc::EFAULT));
+    }
+    let mut buf = [0u8; 8];
+    let n = read_remote_bytes(pid, addr as usize, &mut buf)?;
+    if n < 8 {
+        return Err(io::Error::from_raw_os_error(libc::EFAULT));
+    }
+    Ok(u64::from_ne_bytes(buf))
 }
 
 pub fn read_remote_bytes(pid: u32, addr: usize, buf: &mut [u8]) -> io::Result<usize> {

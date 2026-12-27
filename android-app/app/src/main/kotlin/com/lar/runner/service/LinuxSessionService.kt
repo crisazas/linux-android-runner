@@ -391,20 +391,22 @@ class LinuxSessionService : Service() {
      */
     private fun killRootfsDaemonsIfIdle(rootfs: File) {
         if (sessions.values.any { it.rootfs == rootfs } || pendingLaunches.get() > 0) return
-        val su = launcher.findSuBinary()?.absolutePath ?: return
+        RuntimeLauncher.stopRootlessPulseAudio()
+        val su = launcher.findSuBinary()?.absolutePath
         val targetName = rootfs.name
-        if (!targetName.startsWith("rootfs-")) return
-        val sweep = "pids=\$(ls -ld /proc/[0-9]*/root 2>/dev/null | " +
-            "grep '/$targetName\$' | sed -E 's|.*/proc/([0-9]+)/root.*|\\1|'); " +
-            "[ -z \"\$pids\" ] && exit 0; " +
-            "for pid in \$pids; do kill -TERM \"\$pid\" 2>/dev/null; done; " +
-            "sleep 0.15; " +
-            "pids2=\$(ls -ld /proc/[0-9]*/root 2>/dev/null | " +
-            "grep '/$targetName\$' | sed -E 's|.*/proc/([0-9]+)/root.*|\\1|'); " +
-            "for pid in \$pids2; do kill -KILL \"\$pid\" 2>/dev/null; done"
-        try {
-            ProcessBuilder(su, "-c", sweep).start().waitFor(2000L, java.util.concurrent.TimeUnit.MILLISECONDS)
-        } catch (_: Throwable) {
+        if (su != null && targetName == "rootfs-root") {
+            val sweep = "pids=\$(ls -ld /proc/[0-9]*/root 2>/dev/null | " +
+                "grep '/$targetName\$' | sed -E 's|.*/proc/([0-9]+)/root.*|\\1|'); " +
+                "[ -z \"\$pids\" ] && exit 0; " +
+                "for pid in \$pids; do kill -TERM \"\$pid\" 2>/dev/null; done; " +
+                "sleep 0.15; " +
+                "pids2=\$(ls -ld /proc/[0-9]*/root 2>/dev/null | " +
+                "grep '/$targetName\$' | sed -E 's|.*/proc/([0-9]+)/root.*|\\1|'); " +
+                "for pid in \$pids2; do kill -KILL \"\$pid\" 2>/dev/null; done"
+            try {
+                ProcessBuilder(su, "-c", sweep).start().waitFor(2000L, java.util.concurrent.TimeUnit.MILLISECONDS)
+            } catch (_: Throwable) {
+            }
         }
         File(filesDir, "run/pulse-native").delete()
     }

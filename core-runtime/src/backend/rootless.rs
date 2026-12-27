@@ -3,6 +3,9 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::Arc;
+use std::thread;
 
 use crate::backend::root::build_default_env;
 use crate::backend::{decode_wait_status, ContainerBackend};
@@ -13,6 +16,18 @@ use crate::vfs::Vfs;
 use crate::{BindMount, RuntimeConfig, RuntimeError};
 
 const VIRTUAL_SHIM_PATH: &str = "/.lar/liblar_exec_shim.so";
+const SUPERVISOR_WORKERS: usize = 4;
+
+static ACTIVE_ROOTLESS_CHILD_PID: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn forward_rootless_termination_signal(sig: libc::c_int) {
+    let child = ACTIVE_ROOTLESS_CHILD_PID.load(Ordering::Relaxed);
+    if child > 0 {
+        unsafe {
+            libc::kill(child, sig);
+        }
+    }
+}
 
 pub struct RootlessBackend;
 
@@ -45,9 +60,21 @@ impl ContainerBackend for RootlessBackend {
         }
 
         let vfs = Vfs::new(&config.rootfs, binds)?;
-        let launch = elf::prepare_launch(&vfs, &config.cwd, &config.command)?;
+        let _ = std::fs::create_dir_all(vfs.rootfs().join("dev/shm"));
+        elf::ensure_glibc_android_compat(&vfs, config.verbose);
+        let launch = elf::prepare_launch_with_env(&vfs, &config.cwd, &config.command, &config.env)?;
 
         let mut env_pairs = config.env.clone();
+        if !env_pairs.iter().any(|(k, _)| k == "GLIBC_TUNABLES") {
+            env_pairs.push((
+                "GLIBC_TUNABLES".to_string(),
+                "glibc.pthread.rseq=0".to_string(),
+            ));
+        }
+        let host_uid = unsafe { libc::getuid() };
+        let host_gid = unsafe { libc::getgid() };
+        env_pairs.push(("LAR_HOST_UID".to_string(), host_uid.to_string()));
+        env_pairs.push(("LAR_HOST_GID".to_string(), host_gid.to_string()));
         if let Some(ref host_shim) = shim_path {
             if config.verbose {
                 eprintln!(
@@ -115,10 +142,9 @@ impl ContainerBackend for RootlessBackend {
         }
 
         if pid == 0 {
-            // Child process: install pre-built seccomp_unotify filter with zero heap
-            // allocations and use raw syscalls until execve so Android Bionic wrappers
-            // (e.g. fdsan / property / allocator hooks) cannot trigger intercepted syscalls
-            // before the supervisor receives the listener fd.
+            // Note: Do NOT call setsid()/setpgid() here because Android Zygote's
+            // app seccomp filter blocks SYS_setsid with SIGSYS. Child tree cleanup
+            // is performed via tracked guest TGIDs in SupervisorState.
             let child_sock_fd = child_sock.as_raw_fd();
             drop(parent_sock);
 
@@ -162,39 +188,80 @@ impl ContainerBackend for RootlessBackend {
             }
         }
 
-        // Parent process: seccomp_unotify supervisor.
+        // Parent process: multithreaded seccomp_unotify supervisor.
         drop(child_sock);
 
+        ACTIVE_ROOTLESS_CHILD_PID.store(pid, Ordering::Relaxed);
+        unsafe {
+            let handler = forward_rootless_termination_signal as *const () as libc::sighandler_t;
+            libc::signal(libc::SIGTERM, handler);
+            libc::signal(libc::SIGINT, handler);
+            libc::signal(libc::SIGHUP, handler);
+        }
+
         let listener_fd = seccomp::recv_fd(parent_sock.as_raw_fd()).map_err(|err| {
-            // Reap child on handshake failure to avoid leaving a zombie.
             let mut st = 0;
             unsafe { libc::waitpid(pid, &mut st, 0) };
+            ACTIVE_ROOTLESS_CHILD_PID.store(0, Ordering::Relaxed);
             RuntimeError::Syscall {
                 context: "recv seccomp listener fd from child",
                 err,
             }
         })?;
 
-        seccomp::write_ack(&parent_sock)?;
-        drop(parent_sock);
-
-        let mut state = SupervisorState::new(
+        let state = Arc::new(SupervisorState::new(
             listener_fd.as_raw_fd(),
             vfs,
             config.cwd.clone(),
             config.verbose,
-        );
+        ));
+        state.set_exe(pid as u32, launch.guest_binary.clone());
+        state.set_cwd(pid as u32, config.cwd.clone());
+
+        // Spawn a pool of worker threads to execute seccomp notifications in parallel
+        // (process_vm_readv, VFS translation, host syscalls, NOTIF_ADDFD_SEND) while a
+        // dedicated receiver thread polls `listener_fd` so POLLHUP exits cleanly in 0ms.
+        let listener_raw = listener_fd.as_raw_fd();
+        let (tx, rx) = std::sync::mpsc::channel::<seccomp::SeccompNotif>();
+        let rx = Arc::new(std::sync::Mutex::new(rx));
+        let mut workers = Vec::with_capacity(SUPERVISOR_WORKERS);
+        for idx in 0..SUPERVISOR_WORKERS {
+            let st_clone = Arc::clone(&state);
+            let rx_clone = Arc::clone(&rx);
+            if let Ok(h) = thread::Builder::new()
+                .name(format!("lar-seccomp-w{idx}"))
+                .spawn(move || loop {
+                    let notif = {
+                        let guard = match rx_clone.lock() {
+                            Ok(g) => g,
+                            Err(_) => break,
+                        };
+                        match guard.recv() {
+                            Ok(n) => n,
+                            Err(_) => break,
+                        }
+                    };
+                    st_clone.dispatch(&notif);
+                })
+            {
+                workers.push(h);
+            }
+        }
+
+        // Release child into execve once workers are ready.
+        seccomp::write_ack(&parent_sock)?;
+        drop(parent_sock);
 
         let mut child_status: Option<libc::c_int> = None;
 
         loop {
             let mut pfd = libc::pollfd {
-                fd: listener_fd.as_raw_fd(),
+                fd: listener_raw,
                 events: libc::POLLIN,
                 revents: 0,
             };
 
-            let ready = unsafe { libc::poll(&mut pfd as *mut libc::pollfd, 1, 100) };
+            let ready = unsafe { libc::poll(&mut pfd as *mut libc::pollfd, 1, 50) };
             if ready < 0 {
                 let err = io::Error::last_os_error();
                 if err.raw_os_error() == Some(libc::EINTR) {
@@ -205,13 +272,14 @@ impl ContainerBackend for RootlessBackend {
 
             if ready > 0 {
                 if (pfd.revents & libc::POLLIN) != 0 {
-                    match seccomp::notif_recv(listener_fd.as_raw_fd()) {
-                        Ok(notif) => state.dispatch(&notif),
-                        Err(e) if e.raw_os_error() == Some(libc::EINTR) => continue,
-                        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
-                            // Notification vanished because the tracee exited or received a signal.
-                            continue;
+                    match seccomp::notif_recv(listener_raw) {
+                        Ok(notif) => {
+                            if tx.send(notif).is_err() {
+                                break;
+                            }
                         }
+                        Err(e) if e.raw_os_error() == Some(libc::EINTR) => continue,
+                        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => continue,
                         Err(_) => break,
                     }
                 }
@@ -225,12 +293,34 @@ impl ContainerBackend for RootlessBackend {
                 let w = unsafe { libc::waitpid(pid, &mut st, libc::WNOHANG) };
                 if w == pid {
                     child_status = Some(st);
-                    // Continue polling briefly until POLLHUP in case child spawned grandchildren.
+                    if libc::WIFSIGNALED(st) {
+                        for tgid in state.all_tgids() {
+                            if tgid > 0 {
+                                unsafe {
+                                    libc::kill(tgid as libc::pid_t, libc::SIGKILL);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
 
+        // Drop channel sender so all worker threads drain and exit cleanly.
+        drop(tx);
+        for h in workers {
+            let _ = h.join();
+        }
         drop(listener_fd);
+
+        ACTIVE_ROOTLESS_CHILD_PID.store(0, Ordering::Relaxed);
+        for tgid in state.all_tgids() {
+            if tgid > 0 {
+                unsafe {
+                    libc::kill(tgid as libc::pid_t, libc::SIGKILL);
+                }
+            }
+        }
 
         let final_status = match child_status {
             Some(st) => st,

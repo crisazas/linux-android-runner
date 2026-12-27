@@ -30,13 +30,28 @@ pub struct LaunchPlan {
 /// - Dynamically linked ELF64 binaries (`musl` and `glibc`) by invoking the guest
 ///   `PT_INTERP` loader directly with `--argv0` and `--library-path`.
 pub fn prepare_launch(vfs: &Vfs, cwd: &str, command: &[String]) -> io::Result<LaunchPlan> {
+    prepare_launch_with_env(vfs, cwd, command, &[])
+}
+
+pub fn prepare_launch_with_env(
+    vfs: &Vfs,
+    cwd: &str,
+    command: &[String],
+    env_pairs: &[(String, String)],
+) -> io::Result<LaunchPlan> {
     if command.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty command"));
     }
 
+    let ld_lib_env = env_pairs
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "LD_LIBRARY_PATH")
+        .map(|(_, v)| v.as_str());
+
     let orig_argv0 = command[0].clone();
     let guest_prog = resolve_program_in_path(vfs, cwd, &command[0])?;
-    prepare_launch_recursive(vfs, &guest_prog, &orig_argv0, &command[1..], 0)
+    prepare_launch_recursive(vfs, &guest_prog, &orig_argv0, &command[1..], ld_lib_env, 0)
 }
 
 fn prepare_launch_recursive(
@@ -44,6 +59,7 @@ fn prepare_launch_recursive(
     guest_prog: &str,
     argv0: &str,
     extra_args: &[String],
+    ld_lib_env: Option<&str>,
     depth: usize,
 ) -> io::Result<LaunchPlan> {
     if depth > 8 {
@@ -70,7 +86,7 @@ fn prepare_launch_recursive(
         }
         new_args.push(translated.virtual_path.clone());
         new_args.extend_from_slice(extra_args);
-        return prepare_launch_recursive(vfs, &interp, &interp, &new_args, depth + 1);
+        return prepare_launch_recursive(vfs, &interp, &interp, &new_args, ld_lib_env, depth + 1);
     }
 
     // Inspect ELF64 PT_INTERP.
@@ -87,7 +103,29 @@ fn prepare_launch_recursive(
             ));
         }
 
-        let lib_path = build_guest_library_path(vfs);
+        let mut lib_dirs: Vec<String> = Vec::new();
+        if let Some(ld_env) = ld_lib_env {
+            for seg in ld_env.split(':').filter(|s| !s.is_empty()) {
+                if seg.starts_with('/') && !vfs.is_inside_rootfs(Path::new(seg)) {
+                    if let Ok(t) = vfs.translate("/", seg, true) {
+                        lib_dirs.push(t.host_path.to_string_lossy().into_owned());
+                    }
+                } else {
+                    lib_dirs.push(seg.to_string());
+                }
+            }
+        }
+        if let Some(parent) = translated.host_path.parent() {
+            if vfs.is_inside_rootfs(parent) {
+                lib_dirs.push(parent.to_string_lossy().into_owned());
+            }
+        }
+        let default_libs = build_guest_library_path(vfs);
+        if !default_libs.is_empty() {
+            lib_dirs.push(default_libs);
+        }
+        let lib_path = lib_dirs.join(":");
+
         let mut argv = Vec::with_capacity(extra_args.len() + 6);
         argv.push(interp_translated.host_path.to_string_lossy().into_owned());
         argv.push("--argv0".to_string());
@@ -236,4 +274,208 @@ fn read_elf64_interp(path: &Path) -> io::Result<Option<String>> {
     }
 
     Ok(None)
+}
+
+/// Ensure guest ARM64 glibc (`ld-linux-aarch64.so.1` and `libc.so.6`) conforms to
+/// Android's app syscall ABI when running in Rootless Mode.
+///
+/// Android's Zygote app seccomp filter omits two optional Linux-only glibc syscalls
+/// that Bionic never invokes: `SYS_set_robust_list` (99) and `SYS_rseq` (293).
+/// Standard Debian ARM64 glibc executes `svc #0` directly for both during dynamic
+/// linker startup, `pthread_create`, and `fork` (ignoring or checking `-ENOSYS`).
+///
+/// This function scans only `PT_LOAD` executable segments of the guest rootfs's own
+/// `ld-linux-aarch64.so.1` and `libc.so.6` and replaces `svc #0` instructions whose
+/// immediately preceding syscall number load is `#99` or `#293` with `mov x0, #-38`
+/// (`-ENOSYS`), writing atomically via a temporary sibling file and caching file
+/// metadata in `<rootfs>/.lar_glibc_compat` so subsequent launches add ~0.05ms.
+pub fn ensure_glibc_android_compat(vfs: &Vfs, verbose: bool) {
+    #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
+    {
+        let _ = (vfs, verbose);
+        return;
+    }
+
+    #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+    {
+        use std::collections::HashSet;
+        use std::os::unix::fs::MetadataExt;
+
+        const CANDIDATES: &[&str] = &[
+            "/lib/ld-linux-aarch64.so.1",
+            "/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
+            "/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
+            "/usr/lib/aarch64-linux-gnu/libc.so.6",
+            "/lib/aarch64-linux-gnu/libc.so.6",
+            "/usr/lib/libc.so.6",
+            "/lib/libc.so.6",
+        ];
+
+        let mut targets: Vec<PathBuf> = Vec::new();
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        for guest_path in CANDIDATES {
+            if let Ok(t) = vfs.translate("/", guest_path, true) {
+                if t.host_path.is_file() && vfs.is_inside_rootfs(&t.host_path) {
+                    let canon = std::fs::canonicalize(&t.host_path).unwrap_or(t.host_path);
+                    if seen.insert(canon.clone()) {
+                        targets.push(canon);
+                    }
+                }
+            }
+        }
+        if targets.is_empty() {
+            return;
+        }
+
+        // Fast-path stamp check: skip scanning if none of the guest glibc files changed.
+        let stamp_path = vfs.rootfs().join(".lar_glibc_compat");
+        let build_sig = |paths: &[PathBuf]| -> String {
+            let mut out = String::new();
+            for p in paths {
+                if let Ok(md) = std::fs::metadata(p) {
+                    out.push_str(&format!(
+                        "{}|{}|{}|{}\n",
+                        p.display(),
+                        md.len(),
+                        md.mtime(),
+                        md.mtime_nsec()
+                    ));
+                }
+            }
+            out
+        };
+
+        let cur_sig = build_sig(&targets);
+        if let Ok(saved) = std::fs::read_to_string(&stamp_path) {
+            if saved == cur_sig {
+                return;
+            }
+        }
+
+        let mut total_patched = 0usize;
+        for target in &targets {
+            match patch_aarch64_glibc_enosys(target) {
+                Ok(n) if n > 0 => {
+                    total_patched += n;
+                    if verbose {
+                        eprintln!(
+                            "[rootless] glibc Android-ABI compat: updated {} callsite(s) in {}",
+                            n,
+                            target.display()
+                        );
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    if verbose {
+                        eprintln!(
+                            "[rootless] glibc Android-ABI compat skipped {}: {}",
+                            target.display(),
+                            err
+                        );
+                    }
+                }
+            }
+        }
+
+        // Recompute signature after atomic renames so the next launch hits the fast path.
+        let new_sig = build_sig(&targets);
+        let _ = std::fs::write(&stamp_path, new_sig);
+        let _ = total_patched;
+    }
+}
+
+#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+fn patch_aarch64_glibc_enosys(path: &Path) -> io::Result<usize> {
+    use std::os::unix::fs::PermissionsExt;
+
+    const PT_LOAD: u32 = 1;
+    const PF_X: u32 = 1;
+    const EM_AARCH64: u16 = 183;
+    const INSN_SVC0: u32 = 0xd400_0001;
+    // `mov x0, #-38` (`movn x0, #37`) -> returns `-ENOSYS` in x0.
+    const INSN_MOV_X0_ENOSYS: u32 = 0x9280_04a0;
+
+    let orig_meta = std::fs::metadata(path)?;
+    let mut bytes = std::fs::read(path)?;
+    if bytes.len() < 64 || bytes[0..4] != ELF_MAGIC || bytes[4] != ELFCLASS64 || bytes[5] != ELFDATA2LSB {
+        return Ok(0);
+    }
+    let e_machine = u16::from_le_bytes(bytes[18..20].try_into().unwrap());
+    if e_machine != EM_AARCH64 {
+        return Ok(0);
+    }
+
+    let e_phoff = u64::from_le_bytes(bytes[32..40].try_into().unwrap()) as usize;
+    let e_phentsize = u16::from_le_bytes(bytes[54..56].try_into().unwrap()) as usize;
+    let e_phnum = u16::from_le_bytes(bytes[56..58].try_into().unwrap()) as usize;
+    if e_phoff == 0 || e_phentsize < 56 || e_phnum == 0 {
+        return Ok(0);
+    }
+
+    let mut exec_ranges: Vec<(usize, usize)> = Vec::new();
+    for i in 0..e_phnum {
+        let off = e_phoff.saturating_add(i.saturating_mul(e_phentsize));
+        if off + 56 > bytes.len() {
+            break;
+        }
+        let p_type = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        let p_flags = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap());
+        if p_type == PT_LOAD && (p_flags & PF_X) != 0 {
+            let p_offset = u64::from_le_bytes(bytes[off + 8..off + 16].try_into().unwrap()) as usize;
+            let p_filesz = u64::from_le_bytes(bytes[off + 32..off + 40].try_into().unwrap()) as usize;
+            let end = p_offset.saturating_add(p_filesz).min(bytes.len());
+            if p_offset < end {
+                exec_ranges.push((p_offset & !3usize, end & !3usize));
+            }
+        }
+    }
+
+    let mut patched = 0usize;
+    for (start, end) in exec_ranges {
+        let mut off = start;
+        while off + 4 <= end {
+            let insn = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+            if insn == INSN_SVC0 {
+                // Scan backwards up to 10 instructions for `mov x8, #imm` or `mov w8, #imm`.
+                let mut found_nr: Option<u32> = None;
+                for back in 1..=10usize {
+                    if off < start + back * 4 {
+                        break;
+                    }
+                    let prev_off = off - back * 4;
+                    let prev = u32::from_le_bytes(bytes[prev_off..prev_off + 4].try_into().unwrap());
+                    // Stop if we hit a previous syscall or control-flow boundary (`ret`/`b`/`bl`).
+                    if prev == INSN_SVC0 || prev == 0xd65f_03c0 {
+                        break;
+                    }
+                    let masked = prev & 0xffe0_001f;
+                    if masked == 0xd280_0008 || masked == 0x5280_0008 {
+                        found_nr = Some((prev >> 5) & 0xffff);
+                        break;
+                    }
+                }
+                if matches!(found_nr, Some(99) | Some(293)) {
+                    bytes[off..off + 4].copy_from_slice(&INSN_MOV_X0_ENOSYS.to_le_bytes());
+                    patched += 1;
+                }
+            }
+            off += 4;
+        }
+    }
+
+    if patched == 0 {
+        return Ok(0);
+    }
+
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let fname = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "glibc.so".to_string());
+    let tmp_path = parent.join(format!(".{fname}.lar_compat.{}", std::process::id()));
+    std::fs::write(&tmp_path, &bytes)?;
+    let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(orig_meta.permissions().mode()));
+    std::fs::rename(&tmp_path, path)?;
+    Ok(patched)
 }

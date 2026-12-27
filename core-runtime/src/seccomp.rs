@@ -14,6 +14,9 @@ pub const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
 // Seccomp notification response flags
 pub const SECCOMP_USER_NOTIF_FLAG_CONTINUE: u32 = 1 << 0;
 
+// Seccomp ADDFD flags (Linux 5.14+)
+pub const SECCOMP_ADDFD_FLAG_SEND: u32 = 1 << 1;
+
 // BPF instruction constants (linux/filter.h)
 const BPF_LD: u16 = 0x00;
 const BPF_W: u16 = 0x00;
@@ -294,6 +297,41 @@ pub fn notif_addfd(
         return Err(io::Error::last_os_error());
     }
     Ok(res as i32)
+}
+
+/// Atomically install `srcfd` into the tracee and complete the syscall with that fd
+/// in a single kernel ioctl (`SECCOMP_ADDFD_FLAG_SEND`, Linux 5.14+). Falls back to
+/// `ADDFD` + `NOTIF_SEND` on older kernels.
+pub fn notif_addfd_send(
+    listener_fd: RawFd,
+    id: u64,
+    srcfd: RawFd,
+    newfd_flags: u32,
+) -> io::Result<i32> {
+    let addfd = SeccompNotifAddfd {
+        id,
+        flags: SECCOMP_ADDFD_FLAG_SEND,
+        srcfd: srcfd as u32,
+        newfd: 0,
+        newfd_flags,
+    };
+    let res = unsafe {
+        libc::ioctl(
+            listener_fd,
+            SECCOMP_IOCTL_NOTIF_ADDFD as libc::Ioctl,
+            &addfd as *const SeccompNotifAddfd,
+        )
+    };
+    if res >= 0 {
+        return Ok(res as i32);
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::EINVAL) {
+        let fd = notif_addfd(listener_fd, id, srcfd, newfd_flags)?;
+        respond_value(listener_fd, id, fd as i64)?;
+        return Ok(fd);
+    }
+    Err(err)
 }
 
 pub fn respond_errno(listener_fd: RawFd, id: u64, errno: i32) -> io::Result<()> {

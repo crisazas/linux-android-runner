@@ -7,6 +7,19 @@ use crate::mem;
 use crate::seccomp::{self, SeccompNotif};
 use crate::syscalls::{SupervisorState, AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW};
 
+/// Handle `fstat(fd, statbuf)` (used directly by glibc on aarch64 and x86_64).
+pub fn handle_fstat(state: &SupervisorState, notif: &SeccompNotif) -> io::Result<()> {
+    let fd = notif.data.args[0] as i32;
+    let statbuf_ptr = notif.data.args[1];
+    let proc_fd = std::path::PathBuf::from(format!("/proc/{}/fd/{}", notif.pid, fd));
+    if let Ok(target) = std::fs::read_link(&proc_fd) {
+        if state.vfs.is_inside_rootfs(&target) {
+            return stat_host_path(state, notif, &target, statbuf_ptr, 0);
+        }
+    }
+    seccomp::respond_continue(state.listener_fd, notif.id)
+}
+
 /// Handle `newfstatat(dirfd, pathname, statbuf, flags)`.
 pub fn handle_newfstatat(state: &SupervisorState, notif: &SeccompNotif) -> io::Result<()> {
     let dirfd = notif.data.args[0] as i32;
@@ -17,7 +30,14 @@ pub fn handle_newfstatat(state: &SupervisorState, notif: &SeccompNotif) -> io::R
     if (flags & AT_EMPTY_PATH) != 0 {
         let s = mem::read_c_string(notif.pid, path_ptr, 4).unwrap_or_default();
         if s.is_empty() {
-            // Operating directly on an already-opened fd in the tracee.
+            // Operating on an open fd (glibc fstat on aarch64). If it points inside our
+            // rootfs or bind mounts (e.g. /run/lar), stat it here so st_uid/st_gid = 0.
+            let proc_fd = std::path::PathBuf::from(format!("/proc/{}/fd/{}", notif.pid, dirfd));
+            if let Ok(target) = std::fs::read_link(&proc_fd) {
+                if state.vfs.is_inside_rootfs(&target) {
+                    return stat_host_path(state, notif, &target, statbuf_ptr, 0);
+                }
+            }
             return seccomp::respond_continue(state.listener_fd, notif.id);
         }
     }
@@ -62,6 +82,16 @@ fn stat_impl(
         Err(errno) => return seccomp::respond_errno(state.listener_fd, notif.id, errno),
     };
 
+    stat_host_path(state, notif, &host_path, statbuf_ptr, flags)
+}
+
+fn stat_host_path(
+    state: &SupervisorState,
+    notif: &SeccompNotif,
+    host_path: &Path,
+    statbuf_ptr: u64,
+    flags: i32,
+) -> io::Result<()> {
     let c_host = match CString::new(host_path.as_os_str().as_bytes()) {
         Ok(c) => c,
         Err(_) => return seccomp::respond_errno(state.listener_fd, notif.id, libc::EINVAL),
@@ -83,7 +113,40 @@ fn stat_impl(
         let errno = io::Error::last_os_error()
             .raw_os_error()
             .unwrap_or(libc::ENOENT);
-        return seccomp::respond_errno(state.listener_fd, notif.id, errno);
+        if (errno == libc::EACCES || errno == libc::ENOENT || errno == libc::EPERM)
+            && (host_path == Path::new("/dev/dri/renderD128")
+                || host_path == Path::new("/sys/dev/char/226:128/device/drm"))
+        {
+            if host_path == Path::new("/dev/dri/renderD128") {
+                kstat.st_mode = libc::S_IFCHR | 0o666;
+                kstat.st_rdev = ((226u64 << 8) | 128u64) as _;
+                kstat.st_nlink = 1;
+            } else {
+                kstat.st_mode = libc::S_IFDIR | 0o755;
+                kstat.st_nlink = 2;
+            }
+            kstat.st_uid = 0;
+            kstat.st_gid = 0;
+        } else {
+            return seccomp::respond_errno(state.listener_fd, notif.id, errno);
+        }
+    }
+
+    // Virtualize host app UID/GID to 0 (root) so apt, dpkg, pulseaudio, and dbus see consistent ownership.
+    if kstat.st_uid == state.host_uid {
+        kstat.st_uid = 0;
+    }
+    if kstat.st_gid == state.host_gid {
+        kstat.st_gid = 0;
+    }
+    if kstat.st_nlink == 1 && state.is_emulated_hardlink(host_path) {
+        kstat.st_nlink = 2;
+    }
+    // Virtual DRM render node handle (`.lar_vpu_renderD128`) reports as char device 226:128
+    // so `drmGetNodeTypeFromFd` -> `vaGetDisplayDRM` -> `lar_drv_video.so` works rootless.
+    if host_path.file_name().and_then(|n| n.to_str()) == Some(".lar_vpu_renderD128") {
+        kstat.st_mode = libc::S_IFCHR | 0o666;
+        kstat.st_rdev = ((226u64 << 8) | 128u64) as _;
     }
 
     if !seccomp::notif_id_valid(state.listener_fd, notif.id) {
@@ -118,6 +181,12 @@ pub fn handle_statx(state: &SupervisorState, notif: &SeccompNotif) -> io::Result
     if (flags & AT_EMPTY_PATH) != 0 {
         let s = mem::read_c_string(notif.pid, path_ptr, 4).unwrap_or_default();
         if s.is_empty() {
+            let proc_fd = std::path::PathBuf::from(format!("/proc/{}/fd/{}", notif.pid, dirfd));
+            if let Ok(target) = std::fs::read_link(&proc_fd) {
+                if state.vfs.is_inside_rootfs(&target) {
+                    return statx_host_path(state, notif, &target, flags & !AT_EMPTY_PATH, mask, statxbuf_ptr);
+                }
+            }
             return seccomp::respond_continue(state.listener_fd, notif.id);
         }
     }
@@ -139,12 +208,24 @@ pub fn handle_statx(state: &SupervisorState, notif: &SeccompNotif) -> io::Result
         Err(errno) => return seccomp::respond_errno(state.listener_fd, notif.id, errno),
     };
 
+    statx_host_path(state, notif, &host_path, flags, mask, statxbuf_ptr)
+}
+
+fn statx_host_path(
+    state: &SupervisorState,
+    notif: &SeccompNotif,
+    host_path: &Path,
+    flags: i32,
+    mask: u32,
+    statxbuf_ptr: u64,
+) -> io::Result<()> {
     let c_host = match CString::new(host_path.as_os_str().as_bytes()) {
         Ok(c) => c,
         Err(_) => return seccomp::respond_errno(state.listener_fd, notif.id, libc::EINVAL),
     };
 
     // Kernel struct statx is 256 bytes across all Linux architectures.
+    // Offsets: stx_uid = 20 (u32), stx_gid = 24 (u32).
     let mut statx_buf = [0u8; 256];
     let res = unsafe {
         libc::syscall(
@@ -160,7 +241,43 @@ pub fn handle_statx(state: &SupervisorState, notif: &SeccompNotif) -> io::Result
         let errno = io::Error::last_os_error()
             .raw_os_error()
             .unwrap_or(libc::ENOENT);
-        return seccomp::respond_errno(state.listener_fd, notif.id, errno);
+        if (errno == libc::EACCES || errno == libc::ENOENT || errno == libc::EPERM)
+            && (host_path == Path::new("/dev/dri/renderD128")
+                || host_path == Path::new("/sys/dev/char/226:128/device/drm"))
+        {
+            // Populate basic statx mask (TYPE|MODE|NLINK|UID|GID)
+            statx_buf[0..4].copy_from_slice(&0x1fu32.to_ne_bytes());
+            if host_path == Path::new("/dev/dri/renderD128") {
+                statx_buf[16..20].copy_from_slice(&1u32.to_ne_bytes());
+                statx_buf[28..30].copy_from_slice(&((libc::S_IFCHR as u16) | 0o666).to_ne_bytes());
+                statx_buf[128..132].copy_from_slice(&226u32.to_ne_bytes());
+                statx_buf[132..136].copy_from_slice(&128u32.to_ne_bytes());
+            } else {
+                statx_buf[16..20].copy_from_slice(&2u32.to_ne_bytes());
+                statx_buf[28..30].copy_from_slice(&((libc::S_IFDIR as u16) | 0o755).to_ne_bytes());
+            }
+        } else {
+            return seccomp::respond_errno(state.listener_fd, notif.id, errno);
+        }
+    }
+
+    let uid = u32::from_ne_bytes(statx_buf[20..24].try_into().unwrap());
+    let gid = u32::from_ne_bytes(statx_buf[24..28].try_into().unwrap());
+    if uid == state.host_uid {
+        statx_buf[20..24].copy_from_slice(&0u32.to_ne_bytes());
+    }
+    if gid == state.host_gid {
+        statx_buf[24..28].copy_from_slice(&0u32.to_ne_bytes());
+    }
+    // Offset 16 in struct statx is stx_nlink (u32).
+    let nlink = u32::from_ne_bytes(statx_buf[16..20].try_into().unwrap());
+    if nlink == 1 && state.is_emulated_hardlink(host_path) {
+        statx_buf[16..20].copy_from_slice(&2u32.to_ne_bytes());
+    }
+    if host_path.file_name().and_then(|n| n.to_str()) == Some(".lar_vpu_renderD128") {
+        statx_buf[28..30].copy_from_slice(&((libc::S_IFCHR as u16) | 0o666).to_ne_bytes());
+        statx_buf[128..132].copy_from_slice(&226u32.to_ne_bytes());
+        statx_buf[132..136].copy_from_slice(&128u32.to_ne_bytes());
     }
 
     if !seccomp::notif_id_valid(state.listener_fd, notif.id) {
@@ -175,6 +292,57 @@ pub fn handle_statx(state: &SupervisorState, notif: &SeccompNotif) -> io::Result
         );
     }
 
+    seccomp::respond_value(state.listener_fd, notif.id, 0)
+}
+
+/// Handle `statfs(path, buf)` so `apt-get` / `dpkg` see real free disk space on Android `/data`.
+pub fn handle_statfs(state: &SupervisorState, notif: &SeccompNotif) -> io::Result<()> {
+    let path_ptr = notif.data.args[0];
+    let buf_ptr = notif.data.args[1];
+
+    let guest_path = match mem::read_c_string(notif.pid, path_ptr, libc::PATH_MAX as usize) {
+        Ok(p) => p,
+        Err(e) => {
+            return seccomp::respond_errno(
+                state.listener_fd,
+                notif.id,
+                e.raw_os_error().unwrap_or(libc::EFAULT),
+            );
+        }
+    };
+
+    let host_path = match translate_or_passthrough(state, notif.pid, libc::AT_FDCWD, &guest_path, true) {
+        Ok(p) => p,
+        Err(errno) => return seccomp::respond_errno(state.listener_fd, notif.id, errno),
+    };
+
+    let c_host = match CString::new(host_path.as_os_str().as_bytes()) {
+        Ok(c) => c,
+        Err(_) => return seccomp::respond_errno(state.listener_fd, notif.id, libc::EINVAL),
+    };
+
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    let res = unsafe { libc::statfs(c_host.as_ptr(), &mut st as *mut libc::statfs) };
+    if res < 0 {
+        let errno = io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::ENOENT);
+        return seccomp::respond_errno(state.listener_fd, notif.id, errno);
+    }
+
+    let bytes = unsafe {
+        std::slice::from_raw_parts(
+            &st as *const libc::statfs as *const u8,
+            std::mem::size_of::<libc::statfs>(),
+        )
+    };
+    if let Err(e) = mem::write_remote_bytes(notif.pid, buf_ptr, bytes) {
+        return seccomp::respond_errno(
+            state.listener_fd,
+            notif.id,
+            e.raw_os_error().unwrap_or(libc::EFAULT),
+        );
+    }
     seccomp::respond_value(state.listener_fd, notif.id, 0)
 }
 
@@ -288,6 +456,21 @@ fn readlink_impl(
         }
     };
 
+    // Return the real virtual guest binary path for `/proc/self/exe` (and `/proc/<pid>/exe`)
+    // instead of the `ld-linux` / `ld-musl` dynamic linker (critical for Firefox XPCOM & GLib).
+    if let Some(virtual_exe) = state.resolve_proc_exe_target(notif.pid, &guest_path) {
+        let bytes = virtual_exe.as_bytes();
+        let copy_len = bytes.len().min(bufsiz);
+        if let Err(e) = mem::write_remote_bytes(notif.pid, buf_ptr, &bytes[..copy_len]) {
+            return seccomp::respond_errno(
+                state.listener_fd,
+                notif.id,
+                e.raw_os_error().unwrap_or(libc::EFAULT),
+            );
+        }
+        return seccomp::respond_value(state.listener_fd, notif.id, copy_len as i64);
+    }
+
     // Never follow the final symlink for readlink!
     let host_path = match translate_or_passthrough(state, notif.pid, dirfd, &guest_path, false) {
         Ok(p) => p,
@@ -329,8 +512,8 @@ fn readlink_impl(
     seccomp::respond_value(state.listener_fd, notif.id, copy_len as i64)
 }
 
-/// Handle `chdir(path)` by updating the per-PID virtual working directory in the supervisor.
-pub fn handle_chdir(state: &mut SupervisorState, notif: &SeccompNotif) -> io::Result<()> {
+/// Handle `chdir(path)` by updating the per-TGID virtual working directory in the supervisor.
+pub fn handle_chdir(state: &SupervisorState, notif: &SeccompNotif) -> io::Result<()> {
     let path_ptr = notif.data.args[0];
     let guest_path = match mem::read_c_string(notif.pid, path_ptr, libc::PATH_MAX as usize) {
         Ok(p) => p,
@@ -343,7 +526,7 @@ pub fn handle_chdir(state: &mut SupervisorState, notif: &SeccompNotif) -> io::Re
         }
     };
 
-    let base_cwd = state.cwd_for(notif.pid).to_string();
+    let base_cwd = state.cwd_for(notif.pid);
     let translated = match state.vfs.translate(&base_cwd, &guest_path, true) {
         Ok(t) => t,
         Err(e) => {
@@ -371,6 +554,31 @@ pub fn handle_chdir(state: &mut SupervisorState, notif: &SeccompNotif) -> io::Re
         );
     }
     state.set_cwd(notif.pid, translated.virtual_path);
+    seccomp::respond_value(state.listener_fd, notif.id, 0)
+}
+
+/// Handle `fchdir(fd)` (used by dpkg, tar, find, python, glib) so tracked CWD stays accurate.
+pub fn handle_fchdir(state: &SupervisorState, notif: &SeccompNotif) -> io::Result<()> {
+    let fd = notif.data.args[0] as i32;
+    let proc_fd = std::path::PathBuf::from(format!("/proc/{}/fd/{}", notif.pid, fd));
+    let host_dir = match std::fs::read_link(&proc_fd) {
+        Ok(p) => p,
+        Err(e) => {
+            return seccomp::respond_errno(
+                state.listener_fd,
+                notif.id,
+                e.raw_os_error().unwrap_or(libc::EBADF),
+            );
+        }
+    };
+    if !host_dir.is_dir() {
+        return seccomp::respond_errno(state.listener_fd, notif.id, libc::ENOTDIR);
+    }
+    let vdir = state
+        .vfs
+        .host_to_virtual(&host_dir)
+        .unwrap_or_else(|| host_dir.to_string_lossy().into_owned());
+    state.set_cwd(notif.pid, vdir);
     seccomp::respond_value(state.listener_fd, notif.id, 0)
 }
 
@@ -436,6 +644,7 @@ pub fn handle_mkdirat(state: &SupervisorState, notif: &SeccompNotif) -> io::Resu
             .unwrap_or(libc::EIO);
         return seccomp::respond_errno(state.listener_fd, notif.id, errno);
     }
+    state.vfs.invalidate_cache();
     seccomp::respond_value(state.listener_fd, notif.id, 0)
 }
 
@@ -473,16 +682,23 @@ pub fn handle_unlinkat(state: &SupervisorState, notif: &SeccompNotif) -> io::Res
             .unwrap_or(libc::ENOENT);
         return seccomp::respond_errno(state.listener_fd, notif.id, errno);
     }
+    state.vfs.invalidate_cache();
+    state.unmark_emulated_hardlink(&host_path);
     seccomp::respond_value(state.listener_fd, notif.id, 0)
 }
 
-/// Handle `renameat2(olddirfd, oldpath, newdirfd, newpath, flags)`.
+/// Handle `renameat(olddirfd, oldpath, newdirfd, newpath)` and
+/// `renameat2(olddirfd, oldpath, newdirfd, newpath, flags)`.
 pub fn handle_renameat2(state: &SupervisorState, notif: &SeccompNotif) -> io::Result<()> {
     let olddirfd = notif.data.args[0] as i32;
     let old_ptr = notif.data.args[1];
     let newdirfd = notif.data.args[2] as i32;
     let new_ptr = notif.data.args[3];
-    let flags = notif.data.args[4] as u32;
+    let flags = if notif.data.nr as i64 == libc::SYS_renameat2 {
+        notif.data.args[4] as u32
+    } else {
+        0
+    };
 
     let old_guest = match mem::read_c_string(notif.pid, old_ptr, libc::PATH_MAX as usize) {
         Ok(p) => p,
@@ -539,6 +755,7 @@ pub fn handle_renameat2(state: &SupervisorState, notif: &SeccompNotif) -> io::Re
             .unwrap_or(libc::EIO);
         return seccomp::respond_errno(state.listener_fd, notif.id, errno);
     }
+    state.vfs.invalidate_cache();
     seccomp::respond_value(state.listener_fd, notif.id, 0)
 }
 
@@ -591,6 +808,7 @@ pub fn handle_symlinkat(state: &SupervisorState, notif: &SeccompNotif) -> io::Re
             .unwrap_or(libc::EIO);
         return seccomp::respond_errno(state.listener_fd, notif.id, errno);
     }
+    state.vfs.invalidate_cache();
     seccomp::respond_value(state.listener_fd, notif.id, 0)
 }
 
@@ -666,10 +884,111 @@ pub fn handle_linkat(state: &SupervisorState, notif: &SeccompNotif) -> io::Resul
             &old_host,
         );
         if std::os::unix::fs::symlink(&rel_target, &new_host).is_ok() {
+            state.vfs.invalidate_cache();
+            state.mark_emulated_hardlink(old_host);
             return seccomp::respond_value(state.listener_fd, notif.id, 0);
         }
     }
     seccomp::respond_errno(state.listener_fd, notif.id, errno)
+}
+
+/// Handle `mknodat(dirfd, pathname, mode, dev)` (needed for FIFOs/mkfifo/PulseAudio/tar).
+pub fn handle_mknodat(state: &SupervisorState, notif: &SeccompNotif) -> io::Result<()> {
+    let dirfd = notif.data.args[0] as i32;
+    let path_ptr = notif.data.args[1];
+    let mode = notif.data.args[2] as libc::mode_t;
+    let dev = notif.data.args[3] as libc::dev_t;
+
+    let guest_path = match mem::read_c_string(notif.pid, path_ptr, libc::PATH_MAX as usize) {
+        Ok(p) => p,
+        Err(e) => {
+            return seccomp::respond_errno(
+                state.listener_fd,
+                notif.id,
+                e.raw_os_error().unwrap_or(libc::EFAULT),
+            );
+        }
+    };
+
+    let host_path = match translate_or_passthrough(state, notif.pid, dirfd, &guest_path, false) {
+        Ok(p) => p,
+        Err(errno) => return seccomp::respond_errno(state.listener_fd, notif.id, errno),
+    };
+
+    let c_host = match CString::new(host_path.as_os_str().as_bytes()) {
+        Ok(c) => c,
+        Err(_) => return seccomp::respond_errno(state.listener_fd, notif.id, libc::EINVAL),
+    };
+
+    let ftype = mode & libc::S_IFMT;
+    if ftype == libc::S_IFCHR || ftype == libc::S_IFBLK {
+        // Device node creation requires CAP_MKNOD; return benign EPERM or create regular file?
+        return seccomp::respond_errno(state.listener_fd, notif.id, libc::EPERM);
+    }
+
+    let res = unsafe { libc::mknodat(libc::AT_FDCWD, c_host.as_ptr(), mode, dev) };
+    if res < 0 {
+        let errno = io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO);
+        return seccomp::respond_errno(state.listener_fd, notif.id, errno);
+    }
+    state.vfs.invalidate_cache();
+    seccomp::respond_value(state.listener_fd, notif.id, 0)
+}
+
+/// Handle `truncate(path, length)`.
+pub fn handle_truncate(state: &SupervisorState, notif: &SeccompNotif) -> io::Result<()> {
+    let path_ptr = notif.data.args[0];
+    let length = notif.data.args[1] as libc::off_t;
+
+    let guest_path = match mem::read_c_string(notif.pid, path_ptr, libc::PATH_MAX as usize) {
+        Ok(p) => p,
+        Err(e) => {
+            return seccomp::respond_errno(
+                state.listener_fd,
+                notif.id,
+                e.raw_os_error().unwrap_or(libc::EFAULT),
+            );
+        }
+    };
+
+    let host_path = match translate_or_passthrough(state, notif.pid, libc::AT_FDCWD, &guest_path, true) {
+        Ok(p) => p,
+        Err(errno) => return seccomp::respond_errno(state.listener_fd, notif.id, errno),
+    };
+
+    let c_host = match CString::new(host_path.as_os_str().as_bytes()) {
+        Ok(c) => c,
+        Err(_) => return seccomp::respond_errno(state.listener_fd, notif.id, libc::EINVAL),
+    };
+
+    let res = unsafe { libc::truncate(c_host.as_ptr(), length) };
+    if res < 0 {
+        let errno = io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO);
+        return seccomp::respond_errno(state.listener_fd, notif.id, errno);
+    }
+    seccomp::respond_value(state.listener_fd, notif.id, 0)
+}
+
+/// Handle `getresuid(ruid, euid, suid)` and `getresgid(rgid, egid, sgid)` -> virtual root (0, 0, 0).
+pub fn handle_getres_id(state: &SupervisorState, notif: &SeccompNotif) -> io::Result<()> {
+    let zero = 0u32.to_ne_bytes();
+    for i in 0..3 {
+        let ptr = notif.data.args[i];
+        if ptr != 0 {
+            if let Err(e) = mem::write_remote_bytes(notif.pid, ptr, &zero) {
+                return seccomp::respond_errno(
+                    state.listener_fd,
+                    notif.id,
+                    e.raw_os_error().unwrap_or(libc::EFAULT),
+                );
+            }
+        }
+    }
+    seccomp::respond_value(state.listener_fd, notif.id, 0)
 }
 
 /// Handle `fchmodat(dirfd, pathname, mode, flags)`.
@@ -873,5 +1192,5 @@ fn translate_or_passthrough(
         .vfs
         .translate(&base_cwd, guest_path, follow_last)
         .map_err(|e| e.raw_os_error().unwrap_or(libc::ENOENT))?;
-    Ok(translated.host_path)
+    Ok(state.rewrite_proc_self(pid, translated.host_path))
 }

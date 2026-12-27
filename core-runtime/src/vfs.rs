@@ -1,15 +1,21 @@
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 
 use crate::BindMount;
 
 const MAX_SYMLINK_DEPTH: usize = 40;
+const MAX_SYMLINK_CACHE: usize = 4096;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Vfs {
     rootfs: PathBuf,
     binds: Vec<BindMount>,
+    /// Cache of host path -> Some(symlink_target) or None (not a symlink).
+    /// Eliminates redundant per-component lstat() calls across hot paths (ld-linux, Firefox, dpkg).
+    symlink_cache: RwLock<HashMap<PathBuf, Option<PathBuf>>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,7 +40,35 @@ impl Vfs {
         Ok(Self {
             rootfs: canonical_rootfs,
             binds,
+            symlink_cache: RwLock::new(HashMap::with_capacity(512)),
         })
+    }
+
+    pub fn invalidate_cache(&self) {
+        if let Ok(mut cache) = self.symlink_cache.write() {
+            cache.clear();
+        }
+    }
+
+    fn lookup_symlink(&self, host_path: &Path) -> Option<PathBuf> {
+        if let Ok(cache) = self.symlink_cache.read() {
+            if let Some(entry) = cache.get(host_path) {
+                return entry.clone();
+            }
+        }
+        let resolved = match fs::symlink_metadata(host_path) {
+            Ok(meta) if meta.file_type().is_symlink() => fs::read_link(host_path).ok(),
+            Ok(_) => None,
+            // Don't cache negative lookups (files may be created right after).
+            Err(_) => return None,
+        };
+        if let Ok(mut cache) = self.symlink_cache.write() {
+            if cache.len() >= MAX_SYMLINK_CACHE {
+                cache.clear();
+            }
+            cache.insert(host_path.to_path_buf(), resolved.clone());
+        }
+        resolved
     }
 
     pub fn rootfs(&self) -> &Path {
@@ -126,25 +160,21 @@ impl Vfs {
                 });
             }
 
-            // Inspect whether this component is a symlink inside rootfs.
+            // Inspect whether this component is a symlink inside rootfs (cached).
             if !is_last || follow_last_symlink {
-                match fs::symlink_metadata(&current_host) {
-                    Ok(meta) if meta.file_type().is_symlink() => {
-                        let target = fs::read_link(&current_host)?;
-                        let target_str = target.to_string_lossy();
-                        let parent_vpath = parent_virtual_dir(&current_vpath);
-                        let mut next_vpath = normalize_virtual_path(&parent_vpath, &target_str);
-                        if !is_last {
-                            for rem in &parts[idx + 1..] {
-                                if next_vpath != "/" {
-                                    next_vpath.push('/');
-                                }
-                                next_vpath.push_str(rem);
+                if let Some(target) = self.lookup_symlink(&current_host) {
+                    let target_str = target.to_string_lossy();
+                    let parent_vpath = parent_virtual_dir(&current_vpath);
+                    let mut next_vpath = normalize_virtual_path(&parent_vpath, &target_str);
+                    if !is_last {
+                        for rem in &parts[idx + 1..] {
+                            if next_vpath != "/" {
+                                next_vpath.push('/');
                             }
+                            next_vpath.push_str(rem);
                         }
-                        return self.resolve_virtual(&next_vpath, follow_last_symlink, depth + 1);
                     }
-                    _ => {}
+                    return self.resolve_virtual(&next_vpath, follow_last_symlink, depth + 1);
                 }
             }
         }
@@ -207,6 +237,7 @@ impl Vfs {
 
     pub fn is_inside_rootfs(&self, host_path: &Path) -> bool {
         host_path.starts_with(&self.rootfs)
+            || self.binds.iter().any(|b| host_path.starts_with(&b.host))
     }
 }
 
@@ -259,6 +290,7 @@ pub fn is_passthrough_path(vpath: &str) -> bool {
             | "/dev/urandom"
             | "/dev/tty"
             | "/dev/ptmx"
+            | "/dev/pts"
             | "/dev/stdin"
             | "/dev/stdout"
             | "/dev/stderr"

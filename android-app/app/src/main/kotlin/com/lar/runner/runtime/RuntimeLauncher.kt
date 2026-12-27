@@ -23,6 +23,24 @@ data class CommandResult(val exitCode: Int, val output: String)
 class RuntimeLauncher(private val context: Context) {
     companion object {
         private const val TAG = "RuntimeLauncher"
+        @Volatile
+        private var rootlessPulseProcess: Process? = null
+
+        fun stopRootlessPulseAudio() {
+            val p = rootlessPulseProcess
+            rootlessPulseProcess = null
+            if (p != null && p.isAlive) {
+                try {
+                    p.destroy()
+                    val deadline = System.currentTimeMillis() + 300L
+                    while (p.isAlive && System.currentTimeMillis() < deadline) {
+                        Thread.sleep(20)
+                    }
+                    if (p.isAlive) p.destroyForcibly()
+                } catch (_: Throwable) {
+                }
+            }
+        }
     }
 
     val nativeLibDir: File
@@ -172,11 +190,15 @@ class RuntimeLauncher(private val context: Context) {
 
         if (enableWayland) {
             if (mode == ExecutionMode.ROOTLESS) {
-                // Same-path bind/passthrough so guest AF_UNIX connect() hits the Wayland,
-                // AAudio, and VPU sockets directly at native kernel speed under Android SELinux.
+                // Bind both same-path (`$runDir:$runDir`) for raw-syscall clients (VA-API VPU,
+                // Wayland SHM) and `/run/lar` so shared configs (`/etc/pulse/lar.pa`, `/etc/asound.conf`)
+                // work identically in Rootless and Root modes.
                 args += listOf("--bind", "$runDir:$runDir")
+                args += listOf("--bind", "$runDir:/run/lar")
+                args += listOf("--env", "LAR_RUN_DIR=$runDir")
                 args += listOf("--env", "XDG_RUNTIME_DIR=$runDir")
                 args += listOf("--env", "LAR_AUDIO_SOCKET=$runDir/audio-pcm")
+                args += listOf("--env", "PULSE_SERVER=unix:$runDir/pulse-native")
             } else {
                 args += listOf("--bind", "$runDir:/run/lar")
                 args += listOf("--env", "XDG_RUNTIME_DIR=/run/lar")
@@ -197,6 +219,10 @@ class RuntimeLauncher(private val context: Context) {
             // whenever the VPU bridge is running.
             if (vaapiStaged) {
                 args += listOf("--bind", "$runDir:$guestRunDir")
+                if (mode == ExecutionMode.ROOTLESS) {
+                    args += listOf("--bind", "$runDir:/run/lar")
+                    args += listOf("--env", "LAR_RUN_DIR=$runDir")
+                }
                 args += listOf("--env", "LIBVA_DRIVER_NAME=lar")
                 args += listOf("--env", "LIBVA_DRIVERS_PATH=$guestRunDir")
                 args += listOf("--env", "LAR_VPU_SOCKET=$guestRunDir/vpu-codec")
@@ -253,31 +279,63 @@ class RuntimeLauncher(private val context: Context) {
         // Auto-start PulseAudio daemon routed to Android AAudio if installed in the rootfs.
         val pulseBin = File(rootfs, "usr/bin/pulseaudio")
         val pulseSock = File(waylandRunDir, "pulse-native")
-        if (mode == ExecutionMode.ROOT && pulseBin.isFile && !pulseSock.exists()) {
+        if (pulseBin.isFile && !pulseSock.exists()) {
             try {
                 val devNull = File("/dev/null")
-                val paProc = buildProcessBuilder(
-                    mode = mode,
-                    rootfs = rootfs,
-                    guestCommand = listOf(
-                        "/usr/bin/pulseaudio",
-                        "--system=false",
-                        "--disallow-exit",
-                        "--exit-idle-time=-1",
-                        "--daemonize=yes",
-                        "-n",
-                        "-F",
-                        "/etc/pulse/lar.pa"
-                    ),
-                    enableWayland = true,
-                    verbose = false,
-                    storageShare = StorageShareMode.OFF,
-                    enableTurnip = false
-                )
-                    .redirectOutput(ProcessBuilder.Redirect.to(devNull))
-                    .redirectError(ProcessBuilder.Redirect.to(devNull))
-                    .start()
-                paProc.waitFor(1500L, java.util.concurrent.TimeUnit.MILLISECONDS)
+                if (mode == ExecutionMode.ROOT) {
+                    val paProc = buildProcessBuilder(
+                        mode = mode,
+                        rootfs = rootfs,
+                        guestCommand = listOf(
+                            "/usr/bin/pulseaudio",
+                            "--system=false",
+                            "--disallow-exit",
+                            "--exit-idle-time=-1",
+                            "--daemonize=yes",
+                            "-n",
+                            "-F",
+                            "/etc/pulse/lar.pa"
+                        ),
+                        enableWayland = true,
+                        verbose = false,
+                        storageShare = StorageShareMode.OFF,
+                        enableTurnip = false
+                    )
+                        .redirectOutput(ProcessBuilder.Redirect.to(devNull))
+                        .redirectError(ProcessBuilder.Redirect.to(devNull))
+                        .start()
+                    paProc.waitFor(1500L, java.util.concurrent.TimeUnit.MILLISECONDS)
+                } else {
+                    // In Rootless Mode, keep PulseAudio in foreground under its seccomp supervisor
+                    // so LinuxSessionService can cleanly terminate it when idle.
+                    stopRootlessPulseAudio()
+                    val paProc = buildProcessBuilder(
+                        mode = mode,
+                        rootfs = rootfs,
+                        guestCommand = listOf(
+                            "/usr/bin/pulseaudio",
+                            "--system=false",
+                            "--disallow-exit",
+                            "--exit-idle-time=-1",
+                            "--daemonize=no",
+                            "-n",
+                            "-F",
+                            "/etc/pulse/lar.pa"
+                        ),
+                        enableWayland = true,
+                        verbose = false,
+                        storageShare = StorageShareMode.OFF,
+                        enableTurnip = false
+                    )
+                        .redirectOutput(ProcessBuilder.Redirect.to(devNull))
+                        .redirectError(ProcessBuilder.Redirect.to(devNull))
+                        .start()
+                    rootlessPulseProcess = paProc
+                    val deadline = System.currentTimeMillis() + 1200L
+                    while (!pulseSock.exists() && paProc.isAlive && System.currentTimeMillis() < deadline) {
+                        Thread.sleep(30)
+                    }
+                }
             } catch (t: Throwable) {
                 Log.w(TAG, "PulseAudio auto-start skipped: ${t.message}")
             }
