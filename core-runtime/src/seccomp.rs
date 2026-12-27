@@ -29,6 +29,17 @@ const BPF_RET: u16 = 0x06;
 // Offsets inside struct seccomp_data
 const OFFSET_NR: u32 = 0;
 const OFFSET_ARCH: u32 = 4;
+const OFFSET_ARG0_LO: u32 = 16;
+const OFFSET_ARG0_HI: u32 = 20;
+
+/// Sentinel `dirfd` value passed by `liblar_exec_shim.so` when a `*at()` syscall has
+/// already been translated in userspace to an absolute host path inside `LAR_ROOTFS`.
+/// POSIX / Linux `fs/namei.c` ignores `dirfd` whenever `pathname` is absolute, so our
+/// own `seccomp_unotify` BPF filter can immediately `SECCOMP_RET_ALLOW` with zero trap
+/// overhead while Android's Zygote seccomp + SELinux policies still enforce all rules.
+pub const LAR_BYPASS_DIRFD: i32 = -10001;
+const LAR_BYPASS_DIRFD_LO: u32 = LAR_BYPASS_DIRFD as u32;
+const LAR_BYPASS_DIRFD_HI: u32 = 0xffff_ffff;
 
 #[cfg(target_arch = "x86_64")]
 pub const AUDIT_ARCH_CURRENT: u32 = 0xC000_003E; // AUDIT_ARCH_X86_64
@@ -142,36 +153,75 @@ fn bpf_jump(code: u16, k: u32, jt: u8, jf: u8) -> SockFilter {
 /// Build a seccomp-BPF program that returns `SECCOMP_RET_USER_NOTIF` for every
 /// syscall in `syscalls` on the current architecture, and `SECCOMP_RET_ALLOW` otherwise.
 pub fn build_filter(syscalls: &[i64]) -> Vec<SockFilter> {
-    let mut prog = Vec::with_capacity(syscalls.len() + 6);
+    build_filter_with_fastpath(&[], syscalls)
+}
 
-    // 1. Load seccomp_data.arch and allow non-matching archs (e.g. compat).
+/// Build a seccomp-BPF program with a zero-trap fast-path for `*at()` syscalls in
+/// `dirfd_at_syscalls`: if `args[0] == LAR_BYPASS_DIRFD` (already translated to a safe
+/// absolute path in `liblar_exec_shim.so`), the BPF returns `SECCOMP_RET_ALLOW` directly
+/// without waking the userspace supervisor.
+pub fn build_filter_with_fastpath(
+    dirfd_at_syscalls: &[i64],
+    other_syscalls: &[i64],
+) -> Vec<SockFilter> {
+    let dirfd_len = dirfd_at_syscalls.len();
+    let other_len = other_syscalls.len();
+    let total_checks = dirfd_len + other_len;
+    let mut prog = Vec::with_capacity(total_checks + 10);
+
+    // [0..1] Check architecture; allow non-matching archs.
     prog.push(bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARCH));
-    // From pc=1 (next=2), skip 1 (load nr) + syscalls.len() (jeqs) to land on RET ALLOW.
-    let skip_to_allow = (syscalls.len() + 1) as u8;
+    let skip_to_default_allow = (total_checks + 1) as u8;
     prog.push(bpf_jump(
         BPF_JMP | BPF_JEQ | BPF_K,
         AUDIT_ARCH_CURRENT,
         0,
-        skip_to_allow,
+        skip_to_default_allow,
     ));
 
-    // 2. Load seccomp_data.nr.
+    // [2] Load seccomp_data.nr.
     prog.push(bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_NR));
 
-    // 3. Compare against each intercepted syscall number.
-    for (idx, &nr) in syscalls.iter().enumerate() {
-        let remaining_checks = (syscalls.len() - 1 - idx) as u8;
-        // On match, jump past remaining checks to RET USER_NOTIF (skipping ALLOW).
-        // Layout after loop:
-        //   [allow_idx]: RET ALLOW
-        //   [notif_idx]: RET USER_NOTIF
-        let jt = remaining_checks + 1;
+    // Tail layout starts at T = 3 + total_checks:
+    //   T+0: RET ALLOW        (default fallthrough)
+    //   T+1: LD arg0_lo       (bypass check entry for dirfd_at_syscalls)
+    //   T+2: JEQ BYPASS_LO, jt=0, jf=3 -> T+6 (USER_NOTIF)
+    //   T+3: LD arg0_hi
+    //   T+4: JEQ 0xffffffff, jt=0, jf=1 -> T+6 (USER_NOTIF)
+    //   T+5: RET ALLOW        (userspace-translated fast path)
+    //   T+6: RET USER_NOTIF   (trap to supervisor)
+
+    // [3 .. 3+dirfd_len] Match `*at()` syscalls -> jump to T+1 (bypass check).
+    for (idx, &nr) in dirfd_at_syscalls.iter().enumerate() {
+        let jt = ((dirfd_len - idx) + other_len) as u8;
         prog.push(bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, nr as u32, jt, 0));
     }
 
-    // 4. Default: allow syscall natively.
+    // [3+dirfd_len .. 3+total_checks] Match other intercepted syscalls -> jump to T+6 (USER_NOTIF).
+    for (idx, &nr) in other_syscalls.iter().enumerate() {
+        let jt = ((other_len - idx) + 5) as u8;
+        prog.push(bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, nr as u32, jt, 0));
+    }
+
+    // T+0: Default allow.
     prog.push(bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
-    // 5. Intercepted syscall: notify userspace supervisor.
+    // T+1..T+5: Fast-path check for args[0] == LAR_BYPASS_DIRFD (sign-extended -10001).
+    prog.push(bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARG0_LO));
+    prog.push(bpf_jump(
+        BPF_JMP | BPF_JEQ | BPF_K,
+        LAR_BYPASS_DIRFD_LO,
+        0,
+        3,
+    ));
+    prog.push(bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARG0_HI));
+    prog.push(bpf_jump(
+        BPF_JMP | BPF_JEQ | BPF_K,
+        LAR_BYPASS_DIRFD_HI,
+        0,
+        1,
+    ));
+    prog.push(bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+    // T+6: Notify userspace supervisor.
     prog.push(bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF));
 
     prog

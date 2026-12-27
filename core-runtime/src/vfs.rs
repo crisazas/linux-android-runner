@@ -13,9 +13,12 @@ const MAX_SYMLINK_CACHE: usize = 4096;
 pub struct Vfs {
     rootfs: PathBuf,
     binds: Vec<BindMount>,
+    bind_prefixes: Vec<String>,
     /// Cache of host path -> Some(symlink_target) or None (not a symlink).
     /// Eliminates redundant per-component lstat() calls across hot paths (ld-linux, Firefox, dpkg).
     symlink_cache: RwLock<HashMap<PathBuf, Option<PathBuf>>>,
+    /// Full normalized virtual path -> TranslatedPath cache for O(1) repeated lookups.
+    path_cache: RwLock<HashMap<(bool, String), TranslatedPath>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,10 +40,22 @@ impl Vfs {
         }
         // Longest guest prefix first for deterministic mount precedence.
         binds.sort_by(|a, b| b.guest.len().cmp(&a.guest.len()));
+        let bind_prefixes = binds
+            .iter()
+            .map(|b| {
+                if b.guest == "/" {
+                    "/".to_string()
+                } else {
+                    format!("{}/", b.guest)
+                }
+            })
+            .collect();
         Ok(Self {
             rootfs: canonical_rootfs,
             binds,
+            bind_prefixes,
             symlink_cache: RwLock::new(HashMap::with_capacity(512)),
+            path_cache: RwLock::new(HashMap::with_capacity(512)),
         })
     }
 
@@ -48,6 +63,13 @@ impl Vfs {
         if let Ok(mut cache) = self.symlink_cache.write() {
             cache.clear();
         }
+        if let Ok(mut pcache) = self.path_cache.write() {
+            pcache.clear();
+        }
+    }
+
+    pub fn lookup_symlink_target(&self, host_path: &Path) -> Option<PathBuf> {
+        self.lookup_symlink(host_path)
     }
 
     fn lookup_symlink(&self, host_path: &Path) -> Option<PathBuf> {
@@ -89,7 +111,19 @@ impl Vfs {
         follow_last_symlink: bool,
     ) -> io::Result<TranslatedPath> {
         let initial = normalize_virtual_path(base_cwd, guest_path);
-        self.resolve_virtual(&initial, follow_last_symlink, 0)
+        if let Ok(pcache) = self.path_cache.read() {
+            if let Some(hit) = pcache.get(&(follow_last_symlink, initial.clone())) {
+                return Ok(hit.clone());
+            }
+        }
+        let res = self.resolve_virtual(&initial, follow_last_symlink, 0)?;
+        if let Ok(mut pcache) = self.path_cache.write() {
+            if pcache.len() >= MAX_SYMLINK_CACHE {
+                pcache.clear();
+            }
+            pcache.insert((follow_last_symlink, initial), res.clone());
+        }
+        Ok(res)
     }
 
     fn resolve_virtual(
@@ -188,7 +222,7 @@ impl Vfs {
     }
 
     fn match_bind(&self, vpath: &str) -> Option<TranslatedPath> {
-        for bind in &self.binds {
+        for (bind, prefix) in self.binds.iter().zip(self.bind_prefixes.iter()) {
             if vpath == bind.guest {
                 return Some(TranslatedPath {
                     virtual_path: vpath.to_string(),
@@ -197,12 +231,7 @@ impl Vfs {
                     read_only: bind.read_only,
                 });
             }
-            let prefix = if bind.guest == "/" {
-                "/".to_string()
-            } else {
-                format!("{}/", bind.guest)
-            };
-            if let Some(rest) = vpath.strip_prefix(&prefix) {
+            if let Some(rest) = vpath.strip_prefix(prefix.as_str()) {
                 return Some(TranslatedPath {
                     virtual_path: vpath.to_string(),
                     host_path: bind.host.join(rest),

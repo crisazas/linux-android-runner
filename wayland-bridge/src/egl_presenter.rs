@@ -355,6 +355,11 @@ mod imp {
         h: i32,
     }
 
+    struct MappedDmabuf {
+        ptr: *mut c_void,
+        len: usize,
+    }
+
     pub struct EglPresenter {
         display: EGLDisplay,
         context: EGLContext,
@@ -373,6 +378,10 @@ mod imp {
         ext_tex: c_uint,
         // Persistent EGLImageKHR cache keyed by wl_buffer id (zero create/destroy churn per frame!)
         image_cache: std::collections::HashMap<u64, EGLImageKHR>,
+        // Persistent mmap cache for linear Turnip DMA-BUFs when EGL lacks EGL_EXT_image_dma_buf_import
+        // (eliminates per-frame mmap/munmap page-fault & 8-core TLB shootdown overhead!)
+        dmabuf_map_cache: std::collections::HashMap<u64, MappedDmabuf>,
+        has_dmabuf_import: bool,
         has_dmabuf_modifiers: bool,
         egl_create_image: Option<FnEglCreateImageKhr>,
         egl_destroy_image: Option<FnEglDestroyImageKhr>,
@@ -436,7 +445,10 @@ mod imp {
                 eglDestroyContext(display, context);
                 return None;
             }
-            let _ = eglSwapInterval(display, 1);
+            // Use swap interval 0 so eglSwapBuffers never stalls the single Wayland compositor
+            // loop waiting for SurfaceFlinger VSync (BLASTBufferQueue already triple-buffers
+            // and VSync-locks display presentation automatically).
+            let _ = eglSwapInterval(display, 0);
 
             let shm_prog = build_program(VERT_SRC, FRAG_SHM_SRC);
             if shm_prog == 0 {
@@ -484,12 +496,14 @@ mod imp {
             glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
             let ext_str = eglQueryString(display, EGL_EXTENSIONS);
-            let has_dmabuf_modifiers = if !ext_str.is_null() {
-                CStr::from_ptr(ext_str)
-                    .to_string_lossy()
-                    .contains("EGL_EXT_image_dma_buf_import_modifiers")
+            let (has_dmabuf_import, has_dmabuf_modifiers) = if !ext_str.is_null() {
+                let s = CStr::from_ptr(ext_str).to_string_lossy();
+                (
+                    s.contains("EGL_EXT_image_dma_buf_import"),
+                    s.contains("EGL_EXT_image_dma_buf_import_modifiers"),
+                )
             } else {
-                false
+                (false, false)
             };
 
             let egl_create_image = {
@@ -553,6 +567,8 @@ mod imp {
                 ext_u_swizzle,
                 ext_tex,
                 image_cache: std::collections::HashMap::new(),
+                dmabuf_map_cache: std::collections::HashMap::new(),
+                has_dmabuf_import,
                 has_dmabuf_modifiers,
                 egl_create_image,
                 egl_destroy_image,
@@ -567,6 +583,11 @@ mod imp {
                     unsafe {
                         destroy_img(self.display, img);
                     }
+                }
+            }
+            if let Some(mapped) = self.dmabuf_map_cache.remove(&buffer_key) {
+                unsafe {
+                    libc::munmap(mapped.ptr, mapped.len);
                 }
             }
         }
@@ -609,12 +630,13 @@ mod imp {
                 }
 
                 let (surf_w, surf_h) = self.surface_size(width, height);
-                glViewport(0, 0, surf_w, surf_h);
-                glClearColor(0.0, 0.0, 0.0, 1.0);
-                glClear(GL_COLOR_BUFFER_BIT);
-
                 let (dst_x, dst_y_top, dst_w, dst_h) =
                     compute_fit_rect(surf_w, surf_h, width, height);
+                if dst_x != 0 || dst_y_top != 0 || dst_w != surf_w || dst_h != surf_h {
+                    glViewport(0, 0, surf_w, surf_h);
+                    glClearColor(0.0, 0.0, 0.0, 1.0);
+                    glClear(GL_COLOR_BUFFER_BIT);
+                }
                 glViewport(dst_x, surf_h - dst_y_top - dst_h, dst_w, dst_h);
 
                 glActiveTexture(GL_TEXTURE0);
@@ -722,6 +744,9 @@ mod imp {
                     if img != EGL_NO_IMAGE_KHR {
                         if self.image_cache.len() > 64 {
                             self.clear_image_cache();
+                for (_, mapped) in self.dmabuf_map_cache.drain() {
+                    libc::munmap(mapped.ptr, mapped.len);
+                }
                         }
                         self.image_cache.insert(info.buffer_key, img);
                         egl_log(&format!(
@@ -740,7 +765,10 @@ mod imp {
                 }
             }
 
-            // Fast Path 2: Direct zero-copy EGL_EXT_image_dma_buf_import (Rootless / native DRM DMA-BUF)
+            // Fast Path 2: Direct zero-copy EGL_EXT_image_dma_buf_import (devices exposing it)
+            if !self.has_dmabuf_import {
+                return None;
+            }
             let mut attrs = Vec::with_capacity(18);
             attrs.extend_from_slice(&[
                 EGL_WIDTH,
@@ -776,6 +804,9 @@ mod imp {
             if img != EGL_NO_IMAGE_KHR {
                 if self.image_cache.len() > 64 {
                     self.clear_image_cache();
+                for (_, mapped) in self.dmabuf_map_cache.drain() {
+                    libc::munmap(mapped.ptr, mapped.len);
+                }
                 }
                 self.image_cache.insert(info.buffer_key, img);
                 egl_log(&format!(
@@ -983,25 +1014,31 @@ mod imp {
         pub fn present_dmabuf(
             &mut self,
             info: &DmabufPresentInfo,
+            damage: Option<DamageRect>,
             overlays: &[PopupOverlay<'_>],
         ) -> bool {
             if info.width <= 0 || info.height <= 0 || info.fd < 0 {
                 return false;
             }
 
-            if let (Some(bind_img), true) = (self.gl_egl_image_target_tex2d, self.ext_prog != 0) {
+            if (info.ahb.is_some() || self.has_dmabuf_import)
+                && self.gl_egl_image_target_tex2d.is_some()
+                && self.ext_prog != 0
+            {
+                let bind_img = self.gl_egl_image_target_tex2d.unwrap();
                 unsafe {
                     if eglMakeCurrent(self.display, self.surface, self.surface, self.context)
                         != EGL_FALSE
                     {
                         if let Some((img, swizzle)) = self.get_or_create_egl_image(info) {
                             let (surf_w, surf_h) = self.surface_size(info.width, info.height);
-                            glViewport(0, 0, surf_w, surf_h);
-                            glClearColor(0.0, 0.0, 0.0, 1.0);
-                            glClear(GL_COLOR_BUFFER_BIT);
-
                             let (dst_x, dst_y_top, dst_w, dst_h) =
                                 compute_fit_rect(surf_w, surf_h, info.width, info.height);
+                            if dst_x != 0 || dst_y_top != 0 || dst_w != surf_w || dst_h != surf_h {
+                                glViewport(0, 0, surf_w, surf_h);
+                                glClearColor(0.0, 0.0, 0.0, 1.0);
+                                glClear(GL_COLOR_BUFFER_BIT);
+                            }
                             glViewport(dst_x, surf_h - dst_y_top - dst_h, dst_w, dst_h);
 
                             glActiveTexture(GL_TEXTURE0);
@@ -1031,7 +1068,8 @@ mod imp {
                 }
             }
 
-            // Fallback for linear dmabufs if zero-copy import was rejected by the EGL driver.
+            // Persistent zero-mmap-churn linear DMA-BUF path (maps each swapchain buffer ONCE
+            // and reuses the mapping with DMA_BUF_IOCTL_SYNC + partial damage upload).
             let total_len = (info.offset as usize)
                 .saturating_add((info.height as usize).saturating_mul(info.stride as usize));
             if total_len == 0 {
@@ -1041,24 +1079,51 @@ mod imp {
             const DMA_BUF_SYNC_READ: u64 = 1 << 0;
             const DMA_BUF_SYNC_START: u64 = 0 << 2;
             const DMA_BUF_SYNC_END: u64 = 1 << 2;
-            let ptr = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    total_len,
-                    libc::PROT_READ,
-                    libc::MAP_SHARED,
-                    info.fd,
-                    0,
-                )
+
+            let ptr = match self.dmabuf_map_cache.get(&info.buffer_key) {
+                Some(entry) if entry.len >= total_len => entry.ptr,
+                _ => {
+                    if let Some(old) = self.dmabuf_map_cache.remove(&info.buffer_key) {
+                        unsafe {
+                            libc::munmap(old.ptr, old.len);
+                        }
+                    }
+                    if self.dmabuf_map_cache.len() >= 32 {
+                        for (_, old) in self.dmabuf_map_cache.drain() {
+                            unsafe {
+                                libc::munmap(old.ptr, old.len);
+                            }
+                        }
+                    }
+                    let mapped = unsafe {
+                        libc::mmap(
+                            std::ptr::null_mut(),
+                            total_len,
+                            libc::PROT_READ,
+                            libc::MAP_SHARED,
+                            info.fd,
+                            0,
+                        )
+                    };
+                    if mapped == libc::MAP_FAILED {
+                        let err = std::io::Error::last_os_error();
+                        egl_log(&format!(
+                            "dmabuf mmap FAILED fd={} len={} {}x{} stride={} fmt=0x{:08x} mod=0x{:x} err={}",
+                            info.fd, total_len, info.width, info.height, info.stride, info.drm_format, info.modifier, err
+                        ));
+                        return false;
+                    }
+                    self.dmabuf_map_cache.insert(
+                        info.buffer_key,
+                        MappedDmabuf {
+                            ptr: mapped,
+                            len: total_len,
+                        },
+                    );
+                    mapped
+                }
             };
-            if ptr == libc::MAP_FAILED {
-                let err = std::io::Error::last_os_error();
-                egl_log(&format!(
-                    "dmabuf mmap FAILED fd={} len={} {}x{} stride={} fmt=0x{:08x} mod=0x{:x} err={}",
-                    info.fd, total_len, info.width, info.height, info.stride, info.drm_format, info.modifier, err
-                ));
-                return false;
-            }
+
             let mut sync_start: u64 = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ;
             unsafe {
                 libc::ioctl(info.fd, DMA_BUF_IOCTL_SYNC as _, &mut sync_start as *mut u64);
@@ -1082,13 +1147,12 @@ mod imp {
                 info.height,
                 info.stride as i32,
                 fmt,
-                None,
+                damage,
                 overlays,
             );
             let mut sync_end: u64 = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
             unsafe {
                 libc::ioctl(info.fd, DMA_BUF_IOCTL_SYNC as _, &mut sync_end as *mut u64);
-                libc::munmap(ptr, total_len);
             }
             ok
         }
@@ -1110,6 +1174,9 @@ mod imp {
         fn drop(&mut self) {
             unsafe {
                 self.clear_image_cache();
+                for (_, mapped) in self.dmabuf_map_cache.drain() {
+                    libc::munmap(mapped.ptr, mapped.len);
+                }
                 let _ = eglMakeCurrent(self.display, self.surface, self.surface, self.context);
                 for (_, entry) in self.overlay_tex_cache.drain() {
                     glDeleteTextures(1, &entry.tex);
@@ -1216,6 +1283,7 @@ mod imp {
         pub fn present_dmabuf(
             &mut self,
             _info: &DmabufPresentInfo,
+            _damage: Option<DamageRect>,
             _overlays: &[PopupOverlay<'_>],
         ) -> bool {
             true

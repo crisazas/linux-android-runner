@@ -81,6 +81,22 @@ fn open_impl(
         } else {
             let raw_as_path = std::path::Path::new(&guest_path);
             if state.vfs.is_inside_rootfs(raw_as_path) {
+                // Direct in-rootfs open (e.g. ld-linux loading .so files from --library-path):
+                // if the path lies strictly inside rootfs (not a read-only bind), isn't our
+                // virtual DRM node, and isn't an absolute symlink, let the kernel open it
+                // natively via respond_continue (zero supervisor open/ADDFD/close overhead!).
+                if raw_as_path.starts_with(state.vfs.rootfs())
+                    && raw_as_path.file_name().and_then(|n| n.to_str()) != Some(".lar_vpu_renderD128")
+                {
+                    let is_abs_symlink = state
+                        .vfs
+                        .lookup_symlink_target(raw_as_path)
+                        .map(|t| t.is_absolute())
+                        .unwrap_or(false);
+                    if !is_abs_symlink {
+                        return seccomp::respond_continue(state.listener_fd, notif.id);
+                    }
+                }
                 (raw_as_path.to_path_buf(), false, false)
             } else {
                 let base_cwd = match state.resolve_dirfd_base(notif.pid, dirfd, &guest_path) {

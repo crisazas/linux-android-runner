@@ -113,6 +113,7 @@ mod imp {
         pub fn present_dmabuf_buffer(
             &self,
             info: &DmabufPresentInfo,
+            damage: Option<DamageRect>,
             overlays: &[PopupOverlay<'_>],
         ) -> bool {
             let Ok(mut guard) = self.presenter.lock() else {
@@ -120,7 +121,7 @@ mod imp {
             };
             self.ensure_presenter(&mut guard);
             match &mut *guard {
-                PresenterState::Egl(egl) => egl.present_dmabuf(info, overlays),
+                PresenterState::Egl(egl) => egl.present_dmabuf(info, damage, overlays),
                 _ => false,
             }
         }
@@ -294,6 +295,7 @@ mod imp {
         pub fn present_dmabuf_buffer(
             &self,
             _info: &DmabufPresentInfo,
+            _damage: Option<DamageRect>,
             _overlays: &[PopupOverlay<'_>],
         ) -> bool {
             true

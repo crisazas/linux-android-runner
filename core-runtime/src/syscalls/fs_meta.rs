@@ -8,13 +8,30 @@ use crate::seccomp::{self, SeccompNotif};
 use crate::syscalls::{SupervisorState, AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW};
 
 /// Handle `fstat(fd, statbuf)` (used directly by glibc on aarch64 and x86_64).
+/// Uses zero heap allocations on the hot path so pipes, sockets, and PTYs continue immediately.
 pub fn handle_fstat(state: &SupervisorState, notif: &SeccompNotif) -> io::Result<()> {
     let fd = notif.data.args[0] as i32;
     let statbuf_ptr = notif.data.args[1];
-    let proc_fd = std::path::PathBuf::from(format!("/proc/{}/fd/{}", notif.pid, fd));
-    if let Ok(target) = std::fs::read_link(&proc_fd) {
-        if state.vfs.is_inside_rootfs(&target) {
-            return stat_host_path(state, notif, &target, statbuf_ptr, 0);
+    if fd >= 0 {
+        let mut proc_buf = [0u8; 64];
+        let mut cursor = std::io::Cursor::new(&mut proc_buf[..63]);
+        use std::io::Write;
+        if write!(cursor, "/proc/{}/fd/{}", notif.pid, fd).is_ok() {
+            let mut link_buf = [0u8; 512];
+            let n = unsafe {
+                libc::readlink(
+                    proc_buf.as_ptr() as *const libc::c_char,
+                    link_buf.as_mut_ptr() as *mut libc::c_char,
+                    link_buf.len() - 1,
+                )
+            };
+            if n > 0 && link_buf[0] == b'/' {
+                let target_bytes = &link_buf[..n as usize];
+                let target = Path::new(std::ffi::OsStr::from_bytes(target_bytes));
+                if state.vfs.is_inside_rootfs(target) {
+                    return stat_host_path(state, notif, target, statbuf_ptr, 0);
+                }
+            }
         }
     }
     seccomp::respond_continue(state.listener_fd, notif.id)

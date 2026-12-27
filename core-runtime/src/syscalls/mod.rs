@@ -18,35 +18,42 @@ pub const SYS_FCHMODAT2: i64 = 452;
 pub const AT_EMPTY_PATH: i32 = 0x1000;
 pub const AT_SYMLINK_NOFOLLOW: i32 = 0x0100;
 
-/// List of syscalls intercepted by the `seccomp_unotify` BPF filter on the current arch.
-pub fn intercepted_syscalls() -> Vec<i64> {
-    #[allow(unused_mut)]
-    let mut list = vec![
+/// `*at()` syscalls whose `args[0]` is a `dirfd` and therefore support the zero-trap
+/// `LAR_BYPASS_DIRFD` userspace fast path in `liblar_exec_shim.so`.
+pub fn dirfd_at_syscalls() -> Vec<i64> {
+    vec![
         libc::SYS_openat,
-        SYS_OPENAT2,
-        libc::SYS_fstat,
         libc::SYS_newfstatat,
         libc::SYS_statx,
-        libc::SYS_statfs,
         libc::SYS_readlinkat,
         libc::SYS_faccessat,
         SYS_FACCESSAT2,
+        libc::SYS_mkdirat,
+        libc::SYS_unlinkat,
+        libc::SYS_fchmodat,
+        libc::SYS_utimensat,
+    ]
+}
+
+/// Non-`dirfd` (or special) intercepted syscalls always handled by the supervisor.
+pub fn other_intercepted_syscalls() -> Vec<i64> {
+    #[allow(unused_mut)]
+    let mut list = vec![
+        SYS_OPENAT2,
+        libc::SYS_fstat,
+        libc::SYS_statfs,
         libc::SYS_chdir,
         libc::SYS_fchdir,
         libc::SYS_getcwd,
-        libc::SYS_mkdirat,
-        libc::SYS_unlinkat,
         libc::SYS_renameat,
         libc::SYS_renameat2,
         libc::SYS_symlinkat,
         libc::SYS_linkat,
         libc::SYS_mknodat,
         libc::SYS_truncate,
-        libc::SYS_fchmodat,
         SYS_FCHMODAT2,
         libc::SYS_fchownat,
         libc::SYS_fchown,
-        libc::SYS_utimensat,
         libc::SYS_getuid,
         libc::SYS_geteuid,
         libc::SYS_getgid,
@@ -69,6 +76,13 @@ pub fn intercepted_syscalls() -> Vec<i64> {
     }
 
     list
+}
+
+/// List of all syscalls intercepted by the `seccomp_unotify` BPF filter on the current arch.
+pub fn intercepted_syscalls() -> Vec<i64> {
+    let mut all = dirfd_at_syscalls();
+    all.extend(other_intercepted_syscalls());
+    all
 }
 
 pub struct SupervisorState {

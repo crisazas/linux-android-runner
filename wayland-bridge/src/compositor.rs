@@ -924,7 +924,7 @@ impl CompositorState {
                     modifier: db.plane0.modifier,
                     ahb: db.ahb.clone(),
                 };
-                native.present_dmabuf_buffer(&present, &overlays);
+                native.present_dmabuf_buffer(&present, main_damage, &overlays);
             }
         }
     }

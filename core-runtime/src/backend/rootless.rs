@@ -129,8 +129,9 @@ impl ContainerBackend for RootlessBackend {
         let mut envp_ptrs: Vec<*const libc::c_char> = c_env.iter().map(|s| s.as_ptr()).collect();
         envp_ptrs.push(std::ptr::null());
 
-        let intercepted = syscalls::intercepted_syscalls();
-        let bpf_filter = seccomp::build_filter(&intercepted);
+        let dirfd_at = syscalls::dirfd_at_syscalls();
+        let other = syscalls::other_intercepted_syscalls();
+        let bpf_filter = seccomp::build_filter_with_fastpath(&dirfd_at, &other);
         let (parent_sock, child_sock) = seccomp::create_socketpair()?;
 
         let pid = unsafe { libc::fork() };
@@ -218,9 +219,9 @@ impl ContainerBackend for RootlessBackend {
         state.set_exe(pid as u32, launch.guest_binary.clone());
         state.set_cwd(pid as u32, config.cwd.clone());
 
-        // Spawn a pool of worker threads to execute seccomp notifications in parallel
-        // (process_vm_readv, VFS translation, host syscalls, NOTIF_ADDFD_SEND) while a
-        // dedicated receiver thread polls `listener_fd` so POLLHUP exits cleanly in 0ms.
+        // Spawn a worker pool for potentially blocking syscalls (openat/openat2 on FIFOs
+        // or devices), while executing fast non-blocking metadata syscalls inline on the
+        // receiver thread (eliminating mpsc/Mutex/futex thread-bounce latency!).
         let listener_raw = listener_fd.as_raw_fd();
         let (tx, rx) = std::sync::mpsc::channel::<seccomp::SeccompNotif>();
         let rx = Arc::new(std::sync::Mutex::new(rx));
@@ -274,7 +275,9 @@ impl ContainerBackend for RootlessBackend {
                 if (pfd.revents & libc::POLLIN) != 0 {
                     match seccomp::notif_recv(listener_raw) {
                         Ok(notif) => {
-                            if tx.send(notif).is_err() {
+                            if can_dispatch_inline(&notif) {
+                                state.dispatch(&notif);
+                            } else if tx.send(notif).is_err() {
                                 break;
                             }
                         }
@@ -286,8 +289,10 @@ impl ContainerBackend for RootlessBackend {
                 if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
                     break;
                 }
+                continue;
             }
 
+            // Only reap/poll child exit status on idle timeouts (zero waitpid overhead during bursts).
             if child_status.is_none() {
                 let mut st: libc::c_int = 0;
                 let w = unsafe { libc::waitpid(pid, &mut st, libc::WNOHANG) };
@@ -346,6 +351,20 @@ impl ContainerBackend for RootlessBackend {
 
         Ok(decode_wait_status(final_status))
     }
+}
+
+fn can_dispatch_inline(notif: &seccomp::SeccompNotif) -> bool {
+    let nr = notif.data.nr as i64;
+    if nr == libc::SYS_openat {
+        // O_NONBLOCK or O_DIRECTORY opens can never block on FIFOs; run inline!
+        let flags = notif.data.args[2] as i32;
+        return (flags & (libc::O_NONBLOCK | libc::O_DIRECTORY)) != 0;
+    }
+    if nr == syscalls::SYS_OPENAT2 {
+        return false;
+    }
+    // Metadata, stat, access, readlink, chdir, execve, and get*id syscalls are non-blocking.
+    true
 }
 
 fn resolve_exec_shim(explicit: Option<&PathBuf>) -> Option<PathBuf> {

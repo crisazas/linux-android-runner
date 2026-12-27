@@ -117,7 +117,14 @@ fn prepare_launch_recursive(
         }
         if let Some(parent) = translated.host_path.parent() {
             if vfs.is_inside_rootfs(parent) {
-                lib_dirs.push(parent.to_string_lossy().into_owned());
+                let p_str = parent.to_string_lossy();
+                let is_std_bin = p_str.ends_with("/usr/bin")
+                    || p_str.ends_with("/bin")
+                    || p_str.ends_with("/usr/sbin")
+                    || p_str.ends_with("/sbin");
+                if !is_std_bin {
+                    lib_dirs.push(p_str.into_owned());
+                }
             }
         }
         let default_libs = build_guest_library_path(vfs);
@@ -185,21 +192,28 @@ fn resolve_program_in_path(vfs: &Vfs, cwd: &str, prog: &str) -> io::Result<Strin
 }
 
 pub fn build_guest_library_path(vfs: &Vfs) -> String {
+    // Put the multiarch library directory FIRST (99% of Debian ARM64 .so files live here)
+    // and deduplicate usrmerge symlinks (/lib -> /usr/lib) so ld-linux doesn't waste
+    // 4 failed openat() probes per shared library on every process startup.
     let candidates = [
-        "lib",
-        "usr/lib",
-        "lib64",
-        "usr/lib64",
-        "lib/aarch64-linux-gnu",
         "usr/lib/aarch64-linux-gnu",
-        "lib/x86_64-linux-gnu",
+        "lib/aarch64-linux-gnu",
         "usr/lib/x86_64-linux-gnu",
+        "lib/x86_64-linux-gnu",
+        "usr/lib",
+        "lib",
+        "usr/lib64",
+        "lib64",
     ];
     let mut dirs = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for rel in candidates {
         let p = vfs.rootfs().join(rel);
         if p.is_dir() {
-            dirs.push(p.to_string_lossy().into_owned());
+            let canon = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            if seen.insert(canon.clone()) {
+                dirs.push(canon.to_string_lossy().into_owned());
+            }
         }
     }
     dirs.join(":")
