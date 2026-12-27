@@ -7,10 +7,12 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.hardware.display.DisplayManager
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.view.Display
 import android.view.Surface
 import com.lar.runner.WaylandWindowActivity
 import com.lar.runner.runtime.InputMode
@@ -78,6 +80,30 @@ object WaylandBridge {
     var socketFile: File? = null
         private set
 
+    @Volatile
+    var displayRefreshRateHz: Float = 60f
+        private set
+
+    /**
+     * Probe the highest supported panel refresh rate (e.g. 60, 90, 120, or 144 Hz)
+     * at the display's current physical resolution so Wayland `wl_output.mode`,
+     * `Surface.setFrameRate`, and VSync pacing adapt automatically to any device.
+     */
+    fun detectMaxRefreshRateHz(context: Context): Float {
+        return try {
+            val dm = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+            val display = dm?.getDisplay(Display.DEFAULT_DISPLAY) ?: return 60f
+            val active = display.mode
+            val best = display.supportedModes
+                .filter { it.physicalWidth == active.physicalWidth && it.physicalHeight == active.physicalHeight }
+                .maxOfOrNull { it.refreshRate }
+                ?: display.refreshRate
+            best.coerceIn(30f, 240f)
+        } catch (_: Throwable) {
+            60f
+        }
+    }
+
     fun ensureStarted(context: Context, width: Int, height: Int): File {
         val ctx = context.applicationContext
         appContext = ctx
@@ -86,6 +112,9 @@ object WaylandBridge {
         if (isRunning && socketFile == sock) {
             return sock
         }
+        val refreshHz = detectMaxRefreshRateHz(ctx)
+        displayRefreshRateHz = refreshHz
+        val refreshMhz = (refreshHz * 1000f).toInt().coerceIn(30_000, 240_000)
 
         val listener = object : Any() {
             @Suppress("unused")
@@ -152,14 +181,20 @@ object WaylandBridge {
             }
         }
 
-        val ok = nativeStartServer(sock.absolutePath, width, height, listener)
+        val ok = nativeStartServer(sock.absolutePath, width, height, refreshMhz, listener)
         if (!ok) {
             throw IllegalStateException("Failed to start embedded Wayland server at ${sock.absolutePath}")
         }
         socketFile = sock
         isRunning = true
-        Log.i(TAG, "Wayland server listening at ${sock.absolutePath} (${width}x${height})")
+        Log.i(TAG, "Wayland server listening at ${sock.absolutePath} (${width}x${height} @ ${"%.1f".format(refreshHz)}Hz)")
         return sock
+    }
+
+    fun onVsync() {
+        if (isRunning) {
+            nativeOnVsync()
+        }
     }
 
     fun stop() {
@@ -314,8 +349,12 @@ object WaylandBridge {
         socketPath: String,
         screenWidth: Int,
         screenHeight: Int,
+        refreshMhz: Int,
         listener: Any
     ): Boolean
+
+    @JvmStatic
+    private external fun nativeOnVsync()
 
     @JvmStatic
     private external fun nativeStopServer()

@@ -2,10 +2,17 @@ use std::collections::HashMap;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
+
+static HAS_PENDING_FRAME_CALLBACKS: AtomicBool = AtomicBool::new(false);
+
+pub fn has_pending_frame_callbacks() -> bool {
+    HAS_PENDING_FRAME_CALLBACKS.load(Ordering::Acquire)
+}
 
 use wayland_protocols::wp::linux_dmabuf::zv1::server::{
     zwp_linux_buffer_params_v1, zwp_linux_dmabuf_v1,
@@ -109,6 +116,7 @@ pub enum UiCommand {
     SetClipboard {
         text: String,
     },
+    VsyncTick,
     Shutdown,
 }
 
@@ -129,6 +137,7 @@ impl CompositorHandle {
         socket_path: PathBuf,
         screen_width: i32,
         screen_height: i32,
+        refresh_mhz: i32,
         callback: Arc<dyn WindowEventCallback>,
     ) -> io::Result<Self> {
         if let Some(parent) = socket_path.parent() {
@@ -158,8 +167,10 @@ impl CompositorHandle {
                     rx,
                     screen_width.max(320),
                     screen_height.max(320),
+                    refresh_mhz,
                     callback,
                 );
+                HAS_PENDING_FRAME_CALLBACKS.store(false, Ordering::Release);
                 let _ = std::fs::remove_file(&sock_clone);
             })?;
 
@@ -486,6 +497,8 @@ struct CompositorState {
     next_serial: u32,
     screen_width: i32,
     screen_height: i32,
+    refresh_mhz: i32,
+    frame_interval_us: u64,
     callback: Arc<dyn WindowEventCallback>,
     surfaces: HashMap<ObjectId, SurfaceState>,
     buffers: HashMap<ObjectId, BufferBacking>,
@@ -520,8 +533,12 @@ impl CompositorState {
     fn new(
         screen_width: i32,
         screen_height: i32,
+        refresh_mhz: i32,
         callback: Arc<dyn WindowEventCallback>,
     ) -> Self {
+        let clamped_mhz = refresh_mhz.clamp(30_000, 240_000);
+        // 1e9 / mHz = exact frame period in microseconds (e.g., 120_000 mHz -> 8_333 us)
+        let frame_interval_us = (1_000_000_000u64 / clamped_mhz as u64).max(4_000);
         Self {
             start_time: Instant::now(),
             next_window_id: 1,
@@ -531,6 +548,8 @@ impl CompositorState {
             next_serial: 1,
             screen_width,
             screen_height,
+            refresh_mhz: clamped_mhz,
+            frame_interval_us,
             callback,
             surfaces: HashMap::new(),
             buffers: HashMap::new(),
@@ -704,19 +723,31 @@ impl CompositorState {
         specs
     }
 
-    fn flush_paced_frame_callbacks(&mut self) {
+    fn flush_frame_callbacks_now(&mut self) {
         if self.frame_callbacks.is_empty() {
-            return;
-        }
-        if self.last_frame_tick.elapsed().as_millis() < 16 {
+            HAS_PENDING_FRAME_CALLBACKS.store(false, Ordering::Release);
             return;
         }
         self.last_frame_tick = Instant::now();
         let now = self.now_ms();
         let cbs = std::mem::take(&mut self.frame_callbacks);
+        HAS_PENDING_FRAME_CALLBACKS.store(false, Ordering::Release);
         for cb in cbs {
             cb.done(now);
         }
+    }
+
+    fn flush_paced_frame_callbacks(&mut self) {
+        if self.frame_callbacks.is_empty() {
+            return;
+        }
+        // Fallback pacing when Android Choreographer VSync is not driving ticks.
+        // Gives hardware Choreographer a 2 ms window to win without racing poll().
+        let fallback_us = self.frame_interval_us.saturating_add(2_000);
+        if (self.last_frame_tick.elapsed().as_micros() as u64) < fallback_us {
+            return;
+        }
+        self.flush_frame_callbacks_now();
     }
 
     fn present_window_latest(&self, window_id: u64) {
@@ -1450,6 +1481,9 @@ impl CompositorState {
                     self.offer_clipboard_to_client(dh, &client);
                 }
             }
+            UiCommand::VsyncTick => {
+                self.flush_frame_callbacks_now();
+            }
             UiCommand::Shutdown => return false,
         }
         true
@@ -1462,6 +1496,7 @@ fn run_compositor_loop(
     rx: Receiver<UiCommand>,
     screen_width: i32,
     screen_height: i32,
+    refresh_mhz: i32,
     callback: Arc<dyn WindowEventCallback>,
 ) {
     let mut display: Display<CompositorState> = match Display::new() {
@@ -1480,7 +1515,7 @@ fn run_compositor_loop(
     dh.create_global::<CompositorState, wl_seat::WlSeat, _>(7, ());
     dh.create_global::<CompositorState, wl_data_device_manager::WlDataDeviceManager, _>(3, ());
 
-    let mut state = CompositorState::new(screen_width, screen_height, callback);
+    let mut state = CompositorState::new(screen_width, screen_height, refresh_mhz, callback);
 
     let listen_raw = listener.as_raw_fd();
     let display_raw = display.backend().poll_fd().as_raw_fd();
@@ -1508,7 +1543,14 @@ fn run_compositor_loop(
             },
         ];
 
-        let poll_timeout = if state.frame_callbacks.is_empty() { 50 } else { 8 };
+        let poll_timeout = if state.frame_callbacks.is_empty() {
+            50
+        } else {
+            let fallback_us = state.frame_interval_us.saturating_add(2_000);
+            let elapsed_us = state.last_frame_tick.elapsed().as_micros() as u64;
+            let rem_ms = fallback_us.saturating_sub(elapsed_us) / 1_000;
+            (rem_ms as i32).clamp(1, 16)
+        };
         let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, poll_timeout) };
         if rc < 0 {
             let err = io::Error::last_os_error();
@@ -1895,10 +1937,12 @@ impl Dispatch<wl_surface::WlSurface, ()> for CompositorState {
                     }
                 }
 
-                // Pace wl_surface.frame() callbacks to ~60Hz so clients like Firefox/GTK4
-                // never spin at thousands of FPS in tight frame-callback loops.
+                // Pace wl_surface.frame() callbacks to the display's native refresh rate
+                // (driven by Android Choreographer VSync, with microsecond timer fallback).
                 if !callbacks.is_empty() {
-                    if state.last_frame_tick.elapsed().as_millis() >= 16 {
+                    if (state.last_frame_tick.elapsed().as_micros() as u64)
+                        >= state.frame_interval_us
+                    {
                         state.last_frame_tick = Instant::now();
                         let now = state.now_ms();
                         for cb in callbacks {
@@ -1906,6 +1950,7 @@ impl Dispatch<wl_surface::WlSurface, ()> for CompositorState {
                         }
                     } else {
                         state.frame_callbacks.extend(callbacks);
+                        HAS_PENDING_FRAME_CALLBACKS.store(true, Ordering::Release);
                     }
                 }
             }
@@ -2240,7 +2285,7 @@ impl GlobalDispatch<wl_output::WlOutput, ()> for CompositorState {
             wl_output::Mode::Current | wl_output::Mode::Preferred,
             state.screen_width,
             state.screen_height,
-            60_000,
+            state.refresh_mhz,
         );
         if output.version() >= 2 {
             output.scale(1);

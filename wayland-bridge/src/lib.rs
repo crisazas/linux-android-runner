@@ -31,7 +31,7 @@ mod tests {
     fn wayland_server_binds_and_accepts_client_connection() {
         let sock = std::env::temp_dir().join(format!("lar-wl-test-{}.sock", std::process::id()));
         let mut handle =
-            CompositorHandle::start(sock.clone(), 1080, 2340, Arc::new(NoopCallback)).unwrap();
+            CompositorHandle::start(sock.clone(), 1080, 2340, 120_000, Arc::new(NoopCallback)).unwrap();
 
         let stream = UnixStream::connect(&sock).expect("connect to Wayland socket");
         stream

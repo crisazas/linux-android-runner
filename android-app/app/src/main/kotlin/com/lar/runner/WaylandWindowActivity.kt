@@ -21,10 +21,12 @@ import android.os.SystemClock
 import android.text.InputType
 import android.util.Log
 import android.util.TypedValue
+import android.view.Choreographer
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
@@ -86,6 +88,14 @@ class WaylandWindowActivity : Activity(), WaylandBridge.WindowActivityCallbacks 
     private var topInsetPx = 0
     private var bottomInsetPx = 0
     private var edgeHandleYFrac = 0.34f
+    private var vsyncActive = false
+    private val vsyncCallback = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            if (!vsyncActive) return
+            WaylandBridge.onVsync()
+            Choreographer.getInstance().postFrameCallback(this)
+        }
+    }
 
     private var stickyCtrl = false
     private var stickyAlt = false
@@ -127,6 +137,7 @@ class WaylandWindowActivity : Activity(), WaylandBridge.WindowActivityCallbacks 
         window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
         window.statusBarColor = Color.BLACK
         window.navigationBarColor = Color.BLACK
+        configureHighRefreshRateWindow()
 
         val initialTitle = WaylandBridge.registerActivity(windowId, this)
         updateWindowTitle(intent.getStringExtra(EXTRA_TITLE) ?: initialTitle)
@@ -663,14 +674,38 @@ class WaylandWindowActivity : Activity(), WaylandBridge.WindowActivityCallbacks 
         }
     }
 
+    private fun configureHighRefreshRateWindow() {
+        try {
+            val disp = display ?: return
+            val active = disp.mode
+            val best = disp.supportedModes
+                .filter { it.physicalWidth == active.physicalWidth && it.physicalHeight == active.physicalHeight }
+                .maxByOrNull { it.refreshRate }
+                ?: return
+            val lp = window.attributes
+            lp.preferredDisplayModeId = best.modeId
+            lp.preferredRefreshRate = best.refreshRate
+            window.attributes = lp
+            Log.i(TAG, "Configured window display mode id=${best.modeId} @ ${"%.1f".format(best.refreshRate)}Hz")
+        } catch (t: Throwable) {
+            Log.w(TAG, "High refresh rate window setup skipped: ${t.message}")
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         WaylandBridge.setForegroundActivity(this)
         showFloatingKbButton = prefs.getBoolean(PREF_FLOATING_KB_BTN, false)
         updateOverlayVisibility()
+        if (!vsyncActive) {
+            vsyncActive = true
+            Choreographer.getInstance().postFrameCallback(vsyncCallback)
+        }
     }
 
     override fun onPause() {
+        vsyncActive = false
+        Choreographer.getInstance().removeFrameCallback(vsyncCallback)
         WaylandBridge.clearForegroundActivity(this)
         super.onPause()
     }
@@ -914,7 +949,25 @@ private class WaylandSurfaceView(
         holder.addCallback(this)
     }
 
+    private fun applySurfaceFrameRate(surface: Surface) {
+        val hz = WaylandBridge.displayRefreshRateHz
+        if (hz <= 60.5f) return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                surface.setFrameRate(
+                    hz,
+                    Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                    Surface.CHANGE_FRAME_RATE_ALWAYS
+                )
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                surface.setFrameRate(hz, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
     override fun surfaceCreated(holder: SurfaceHolder) {
+        applySurfaceFrameRate(holder.surface)
         val rect = holder.surfaceFrame
         if (!cursorInitialized && rect.width() > 0 && rect.height() > 0) {
             cursorX = rect.width() * 0.5f
@@ -940,6 +993,7 @@ private class WaylandSurfaceView(
         }
         cursorOverlay.updatePosition(cursorX, cursorY, dragButtonHeld)
         if (!surfaceAttached) {
+            applySurfaceFrameRate(holder.surface)
             WaylandBridge.attachSurface(windowId, holder.surface, width, height)
             surfaceAttached = true
         }

@@ -123,6 +123,7 @@ pub extern "system" fn Java_com_lar_runner_wayland_WaylandBridge_nativeStartServ
     socket_path: JString,
     screen_width: jint,
     screen_height: jint,
+    refresh_mhz: jint,
     listener: JObject,
 ) -> jboolean {
     let path_str: String = match env.get_string(&socket_path) {
@@ -161,7 +162,7 @@ pub extern "system" fn Java_com_lar_runner_wayland_WaylandBridge_nativeStartServ
         .map(|p| p.join("vpu-codec"))
         .unwrap_or_else(|| PathBuf::from("/tmp/lar-vpu-codec"));
 
-    match CompositorHandle::start(wayland_path, screen_width, screen_height, cb) {
+    match CompositorHandle::start(wayland_path, screen_width, screen_height, refresh_mhz, cb) {
         Ok(handle) => {
             *guard = Some(handle);
             if let Ok(mut ag) = audio_slot().lock() {
@@ -183,6 +184,21 @@ pub extern "system" fn Java_com_lar_runner_wayland_WaylandBridge_nativeStartServ
             JNI_TRUE
         }
         Err(_) => JNI_FALSE,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_lar_runner_wayland_WaylandBridge_nativeOnVsync(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    if !crate::compositor::has_pending_frame_callbacks() {
+        return;
+    }
+    if let Ok(guard) = compositor_slot().try_lock() {
+        if let Some(ref handle) = *guard {
+            handle.send(UiCommand::VsyncTick);
+        }
     }
 }
 
