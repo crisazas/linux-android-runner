@@ -83,6 +83,7 @@
 #define SYS_getcwd 79
 #define SYS_openat 257
 #define SYS_newfstatat 262
+#define SYS_linkat 265
 #define SYS_readlinkat 267
 #define SYS_faccessat 269
 #define SYS_execveat 322
@@ -132,6 +133,7 @@ static inline long sys_call6(long n, long a1, long a2, long a3, long a4, long a5
 #elif defined(__aarch64__)
 #define SYS_getcwd 17
 #define SYS_ioctl 29
+#define SYS_linkat 37
 #define SYS_faccessat 48
 #define SYS_openat 56
 #define SYS_close 57
@@ -2063,12 +2065,21 @@ static int lar_resolve_symlink_cached(
     return 1;
 }
 
+static volatile int g_proc_used_link = 0;
+
 static int fast_fstatat_impl(int dirfd, const char *path, void *statbuf, int flags) {
     if (!path || !statbuf) {
         set_errno(EFAULT);
         return -1;
     }
-    if ((flags & AT_EMPTY_PATH) == 0 && path[0] == '/') {
+    /*
+     * After a process calls link()/linkat() (e.g. shadow-utils groupadd/useradd lock files),
+     * or for dotted lock files in /etc/, route stat through the seccomp supervisor so
+     * Android SELinux emulated hardlinks report st_nlink >= 2.
+     */
+    int skip_bypass = g_proc_used_link ||
+        (path[0] == '/' && s_starts_with(path, "/etc/") && s_contains_char(path + 5, '.'));
+    if (!skip_bypass && (flags & AT_EMPTY_PATH) == 0 && path[0] == '/') {
         const char *rootfs = get_cached_env_val("LAR_ROOTFS=");
         if (!rootfs && environ) rootfs = find_env_val(environ, "LAR_ROOTFS=");
         char host_path[MAX_PATH];
@@ -2370,6 +2381,30 @@ int symlink(const char *target, const char *linkpath) {
     if (real) return real(target, linkpath);
     set_errno(ENOSYS);
     return -1;
+}
+
+__attribute__((visibility("default")))
+int link(const char *oldpath, const char *newpath) {
+    g_proc_used_link = 1;
+    dir_cache_invalidate();
+    long r = sys_call5(SYS_linkat, AT_FDCWD, (long)oldpath, AT_FDCWD, (long)newpath, 0);
+    if (r < 0) {
+        set_errno((int)(-r));
+        return -1;
+    }
+    return 0;
+}
+
+__attribute__((visibility("default")))
+int linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath, int flags) {
+    g_proc_used_link = 1;
+    dir_cache_invalidate();
+    long r = sys_call5(SYS_linkat, olddirfd, (long)oldpath, newdirfd, (long)newpath, flags);
+    if (r < 0) {
+        set_errno((int)(-r));
+        return -1;
+    }
+    return 0;
 }
 
 __attribute__((visibility("default")))
