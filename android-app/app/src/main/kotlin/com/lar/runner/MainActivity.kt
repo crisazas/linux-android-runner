@@ -5,6 +5,7 @@ import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.os.Bundle
@@ -30,6 +31,7 @@ import com.lar.runner.rootfs.DistroKind
 import com.lar.runner.rootfs.DistroPreset
 import com.lar.runner.rootfs.LinuxDesktopApp
 import com.lar.runner.rootfs.RootfsManager
+import com.lar.runner.runtime.ActiveGpuBackend
 import com.lar.runner.runtime.DeviceProfile
 import com.lar.runner.runtime.ExecutionMode
 import com.lar.runner.runtime.InputMode
@@ -63,11 +65,13 @@ class MainActivity : Activity() {
     private lateinit var rootfsManager: RootfsManager
 
     // Persistent top & navigation chrome
+    private lateinit var topBar: LinearLayout
     private lateinit var topTitle: TextView
     private lateinit var topSubtitle: TextView
     private lateinit var statusChip: TextView
     private lateinit var pageContent: LinearLayout
     private lateinit var pageScroll: ScrollView
+    private lateinit var navWrapper: FrameLayout
     private lateinit var bottomNavRow: LinearLayout
 
     // Live operation banner (visible on every tab during bootstrap / package install)
@@ -88,6 +92,7 @@ class MainActivity : Activity() {
     private var storeCategoryFilter: String = "All"
     private var storeSearchQuery: String = ""
     private var lastCustomCommand: String = "/usr/bin/foot /bin/bash"
+    private var lastInstallError: String? = null
     private val logLines = ArrayList<String>()
 
     @Volatile
@@ -130,7 +135,7 @@ class MainActivity : Activity() {
         }
 
         // Expressive Top App Bar
-        val topBar = LinearLayout(this).apply {
+        topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(m3.dp(22), m3.dp(42), m3.dp(20), m3.dp(12))
@@ -202,7 +207,7 @@ class MainActivity : Activity() {
         root.addView(pageScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
         // Material 3 Expressive Floating-Pill Navigation Bar
-        val navWrapper = FrameLayout(this).apply {
+        navWrapper = FrameLayout(this).apply {
             setBackgroundColor(m3.surfaceContainerLow)
             setPadding(m3.dp(14), m3.dp(10), m3.dp(14), m3.dp(18))
         }
@@ -219,6 +224,7 @@ class MainActivity : Activity() {
         root.addView(navWrapper)
 
         setContentView(root)
+        applyResponsivePagePadding()
         LinuxSessionService.addSessionListener(sessionListener)
         rebuildBottomNav()
         refreshDeviceProfile()
@@ -249,6 +255,36 @@ class MainActivity : Activity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleIntentExtras(intent)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        applyResponsivePagePadding()
+        renderCurrentTab()
+    }
+
+    private fun currentWidthDp(): Float {
+        val dm = resources.displayMetrics
+        return dm.widthPixels / dm.density.coerceAtLeast(1f)
+    }
+
+    private fun responsiveAppColumns(): Int = when {
+        currentWidthDp() >= 900f -> 4
+        currentWidthDp() >= 580f -> 3
+        else -> 2
+    }
+
+    private fun applyResponsivePagePadding() {
+        val wDp = currentWidthDp()
+        val sidePadDp = when {
+            wDp >= 960f -> ((wDp - 880f) / 2f).toInt().coerceAtLeast(28)
+            wDp >= 640f -> 28
+            else -> 18
+        }
+        topBar.setPadding(m3.dp(sidePadDp + 4), m3.dp(42), m3.dp(sidePadDp + 2), m3.dp(12))
+        pageContent.setPadding(m3.dp(sidePadDp), m3.dp(4), m3.dp(sidePadDp), m3.dp(24))
+        val navSideDp = if (wDp >= 960f) ((wDp - 640f) / 2f).toInt().coerceAtLeast(28) else 14
+        navWrapper.setPadding(m3.dp(navSideDp), m3.dp(10), m3.dp(navSideDp), m3.dp(18))
     }
 
     private fun switchTab(tab: NavTab) {
@@ -303,7 +339,7 @@ class MainActivity : Activity() {
         val rootfs = rootfsManager.rootfsDirFor(selectedMode)
         val distro = if (rootfsManager.isInstalled(selectedMode)) AppCatalog.detectDistro(rootfs) else null
         val modeTag = if (selectedMode == ExecutionMode.ROOT) "Root" else "Rootless"
-        val hasTurnip = turnipEnabled && DeviceProfile.findTurnipIcd(rootfs) != null
+        val gpuBackend = DeviceProfile.resolveActiveGpuBackend(rootfs, turnipEnabled, launcher.virglServerBin.isFile)
 
         topTitle.text = when (currentTab) {
             NavTab.APPS -> "Linux Apps"
@@ -315,18 +351,22 @@ class MainActivity : Activity() {
             NavTab.APPS -> distro?.let { "${it.label} · $modeTag · ${selectedInputMode.label}" } ?: "Set up a Linux environment"
             NavTab.STORE -> distro?.let { "Install packages via ${it.pkgManagerName} (${it.label})" } ?: "Install a distro first"
             NavTab.RUNNING -> "Manage active windows & background services"
-            NavTab.SYSTEM -> deviceProfile?.let { "${it.model} · ${it.gpuFamily.label} · ${it.cpuCores}c/${it.totalRamGb}GB" }
-                ?: "Hardware, storage, GPU & logs"
+            NavTab.SYSTEM -> deviceProfile?.let {
+                val gpuName = it.gpuRenderer.ifBlank { it.gpuFamily.label }
+                "${it.model} · $gpuName · ${it.refreshRateHz}Hz · ${it.cpuCores}c/${it.totalRamGb}GB"
+            } ?: "Hardware, storage, GPU & logs"
         }
-        statusChip.text = when {
-            hasTurnip -> "Vulkan · $modeTag"
-            else -> modeTag
+        statusChip.text = when (gpuBackend) {
+            ActiveGpuBackend.TURNIP_ZINK -> "Vulkan · $modeTag"
+            ActiveGpuBackend.VIRGL_GLES -> "GPU · $modeTag"
+            ActiveGpuBackend.SOFTWARE -> modeTag
         }
+        val gpuActive = gpuBackend != ActiveGpuBackend.SOFTWARE
         statusChip.background = m3.rippleShape(
-            if (hasTurnip) m3.tertiaryContainer else m3.secondaryContainer,
+            if (gpuActive) m3.tertiaryContainer else m3.secondaryContainer,
             999f
         )
-        statusChip.setTextColor(if (hasTurnip) m3.onTertiaryContainer else m3.onSecondaryContainer)
+        statusChip.setTextColor(if (gpuActive) m3.onTertiaryContainer else m3.onSecondaryContainer)
     }
 
     private fun renderCurrentTab() {
@@ -441,10 +481,12 @@ class MainActivity : Activity() {
             return
         }
 
-        // Clean 2-column M3 Expressive App Grid
+        // Adaptive 2/3/4-column M3 Expressive App Grid (phones, tablets, portrait & landscape)
+        val cols = responsiveAppColumns()
         var row: LinearLayout? = null
         apps.forEachIndexed { idx, app ->
-            if (idx % 2 == 0) {
+            val colIdx = idx % cols
+            if (colIdx == 0) {
                 row = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                 }
@@ -457,12 +499,22 @@ class MainActivity : Activity() {
             }
             val tile = buildAppTile(app, rootfs)
             val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                if (idx % 2 == 0) rightMargin = m3.dp(6) else leftMargin = m3.dp(6)
+                if (colIdx > 0) leftMargin = m3.dp(6)
+                if (colIdx < cols - 1) rightMargin = m3.dp(6)
             }
             row?.addView(tile, lp)
         }
-        if (apps.size % 2 == 1) {
-            row?.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f).apply { leftMargin = m3.dp(6) })
+        val rem = apps.size % cols
+        if (rem != 0) {
+            for (c in rem until cols) {
+                row?.addView(
+                    View(this),
+                    LinearLayout.LayoutParams(0, 1, 1f).apply {
+                        leftMargin = m3.dp(6)
+                        if (c < cols - 1) rightMargin = m3.dp(6)
+                    }
+                )
+            }
         }
 
         // Prominent "Get More Apps" Expressive tonal button
@@ -578,6 +630,34 @@ class MainActivity : Activity() {
         }
         val distro = AppCatalog.detectDistro(rootfs)
 
+        lastInstallError?.let { errMsg ->
+            val errCard = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = m3.shape(m3.errorContainer, 20f)
+                setPadding(m3.dp(16), m3.dp(12), m3.dp(12), m3.dp(12))
+            }
+            val errTv = TextView(this).apply {
+                text = errMsg
+                textSize = 12f
+                setTextColor(m3.onErrorContainer)
+            }
+            val dismissBtn = m3.makePillButton(this, "Dismiss", m3.surfaceContainer, m3.onSurface, padH = 12, padV = 6, textSp = 11f) {
+                lastInstallError = null
+                renderCurrentTab()
+            }
+            errCard.addView(errTv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = m3.dp(8)
+            })
+            errCard.addView(dismissBtn)
+            pageContent.addView(
+                errCard,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = m3.dp(12)
+                }
+            )
+        }
+
         // M3 Search Bar + Direct custom package install
         val searchRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -686,9 +766,11 @@ class MainActivity : Activity() {
 
     private fun populateStoreList(host: LinearLayout, rootfs: File, distro: DistroKind) {
         val q = storeSearchQuery.trim().lowercase()
+        val hasAdreno = DeviceProfile.hasAdrenoKgsl()
         val filtered = AppCatalog.entries.filter { entry ->
             val pkgs = AppCatalog.packagesFor(distro, entry)
             pkgs.isNotEmpty() &&
+                (!entry.adrenoOnly || hasAdreno) &&
                 (storeCategoryFilter == "All" || entry.category == storeCategoryFilter) &&
                 (q.isEmpty() ||
                     entry.name.lowercase().contains(q) ||
@@ -976,31 +1058,46 @@ class MainActivity : Activity() {
     // -------------------------------------------------------------------------
     private fun renderSystemTab() {
         val rootfs = rootfsManager.rootfsDirFor(selectedMode)
-        val hasTurnip = DeviceProfile.findTurnipIcd(rootfs) != null
+        val hasAdreno = DeviceProfile.hasAdrenoKgsl()
+        val hasTurnip = hasAdreno && DeviceProfile.findTurnipIcd(rootfs) != null
+        val hasMesaDri = DeviceProfile.hasMesaDri(rootfs)
+        val hasVirgl = launcher.virglServerBin.isFile
+        val gpuBackend = DeviceProfile.resolveActiveGpuBackend(rootfs, turnipEnabled, hasVirgl)
+        val gpuName = deviceProfile?.gpuRenderer?.ifBlank { deviceProfile?.gpuFamily?.label } ?: "Android GPU"
 
         // Runtime Mode Card
         pageContent.addView(m3.makeSectionTitle(this, "EXECUTION RUNTIME"))
         val rtCard = m3.makeCard(this, m3.surfaceContainer, radiusDp = 24f, padH = 18, padV = 16)
-        rtCard.addView(
-            m3.makeSegmentedToggle(
-                this,
-                listOf(
-                    "Rootless (unotify)" to (selectedMode == ExecutionMode.ROOTLESS),
-                    "Root (chroot)" to (selectedMode == ExecutionMode.ROOT)
-                )
-            ) { idx ->
-                selectedMode = if (idx == 0) ExecutionMode.ROOTLESS else ExecutionMode.ROOT
-                renderCurrentTab()
-            }
-        )
+        if (rootStatus != RootStatus.UNAVAILABLE || selectedMode == ExecutionMode.ROOT) {
+            rtCard.addView(
+                m3.makeSegmentedToggle(
+                    this,
+                    listOf(
+                        "Rootless (unotify)" to (selectedMode == ExecutionMode.ROOTLESS),
+                        "Root (chroot)" to (selectedMode == ExecutionMode.ROOT)
+                    )
+                ) { idx ->
+                    selectedMode = if (idx == 0) ExecutionMode.ROOTLESS else ExecutionMode.ROOT
+                    renderCurrentTab()
+                }
+            )
+        } else {
+            rtCard.addView(TextView(this).apply {
+                text = "Rootless Mode (seccomp_unotify)"
+                textSize = 14.5f
+                setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
+                setTextColor(m3.onSurface)
+            })
+        }
         val rtDesc = TextView(this).apply {
-            text = when (selectedMode) {
-                ExecutionMode.ROOT -> "KernelSU / su chroot with full apt/dpkg, Turnip GPU, and isolated mounts."
-                ExecutionMode.ROOTLESS -> "Zero-root seccomp_unotify VFS virtualization — works on any stock Android."
+            text = when {
+                selectedMode == ExecutionMode.ROOT -> "KernelSU / su chroot with full apt/dpkg, hardware GPU, and isolated mounts."
+                rootStatus == RootStatus.UNAVAILABLE -> "Zero-root VFS virtualization — automatically active on this stock Android device."
+                else -> "Zero-root seccomp_unotify VFS virtualization — works on any stock Android."
             }
             textSize = 12f
             setTextColor(m3.onSurfaceVariant)
-            setPadding(m3.dp(4), m3.dp(10), m3.dp(4), 0)
+            setPadding(m3.dp(4), m3.dp(8), m3.dp(4), 0)
         }
         rtCard.addView(rtDesc)
         pageContent.addView(rtCard)
@@ -1009,28 +1106,31 @@ class MainActivity : Activity() {
         pageContent.addView(m3.makeSectionTitle(this, "HARDWARE & STORAGE"))
         val hwCard = m3.makeCard(this, m3.surfaceContainer, radiusDp = 24f, padH = 18, padV = 16)
 
-        // GPU row
+        // Universal GPU row (adapts automatically to Adreno Turnip+Zink vs Universal VirGL Hardware GPU)
         val gpuRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
         val gpuTextCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         gpuTextCol.addView(TextView(this).apply {
-            text = "Vulkan Turnip GPU Acceleration"
+            text = if (hasAdreno) "Hardware GPU (Turnip / VirGL)" else "Hardware GPU Acceleration"
             textSize = 14.5f
             setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
             setTextColor(m3.onSurface)
         })
         gpuTextCol.addView(TextView(this).apply {
             text = when {
-                hasTurnip && turnipEnabled -> "Active · Adreno KGSL Vulkan 1.4 + Zink"
-                hasTurnip -> "Installed (paused — using software renderer)"
-                else -> "Not installed yet — tap Install in Store"
+                gpuBackend == ActiveGpuBackend.TURNIP_ZINK -> "Active · $gpuName (Turnip Vulkan 1.4 + Zink)"
+                gpuBackend == ActiveGpuBackend.VIRGL_GLES -> "Active · VirGL Hardware GPU ($gpuName)"
+                !turnipEnabled && (hasTurnip || (hasVirgl && hasMesaDri)) -> "Paused — using CPU software renderer"
+                hasAdreno -> "Install Turnip Vulkan or Mesa GPU drivers in Store"
+                else -> "Install Mesa GPU drivers to accelerate $gpuName"
             }
             textSize = 12f
             setTextColor(m3.onSurfaceVariant)
         })
-        val gpuBtn = if (hasTurnip) {
+        val canToggleGpu = hasTurnip || (hasVirgl && hasMesaDri)
+        val gpuBtn = if (canToggleGpu) {
             m3.makePillButton(
                 this,
                 if (turnipEnabled) "Enabled" else "Off",
@@ -1044,8 +1144,9 @@ class MainActivity : Activity() {
                 renderCurrentTab()
             }
         } else {
+            val targetId = if (hasAdreno) "turnip-kgsl" else "mesa-gpu"
             m3.makePillButton(this, "Install", m3.primary, m3.onPrimary, padH = 16, padV = 9, textSp = 12f) {
-                AppCatalog.findById("turnip-kgsl")?.let { installCatalogApp(it) }
+                AppCatalog.findById(targetId)?.let { installCatalogApp(it) }
             }
         }
         gpuRow.addView(gpuTextCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
@@ -1308,6 +1409,34 @@ class MainActivity : Activity() {
     private fun installCatalogApp(app: CatalogApp) {
         val rootfs = rootfsManager.rootfsDirFor(selectedMode)
         val distro = AppCatalog.detectDistro(rootfs)
+
+        lastInstallError?.let { errMsg ->
+            val errCard = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = m3.shape(m3.errorContainer, 20f)
+                setPadding(m3.dp(16), m3.dp(12), m3.dp(12), m3.dp(12))
+            }
+            val errTv = TextView(this).apply {
+                text = errMsg
+                textSize = 12f
+                setTextColor(m3.onErrorContainer)
+            }
+            val dismissBtn = m3.makePillButton(this, "Dismiss", m3.surfaceContainer, m3.onSurface, padH = 12, padV = 6, textSp = 11f) {
+                lastInstallError = null
+                renderCurrentTab()
+            }
+            errCard.addView(errTv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = m3.dp(8)
+            })
+            errCard.addView(dismissBtn)
+            pageContent.addView(
+                errCard,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = m3.dp(12)
+                }
+            )
+        }
         val packages = AppCatalog.packagesFor(distro, app)
         if (packages.isEmpty()) return
         installPackagesInternal(app.id, app.name, packages, isTurnip = app.id == "turnip-kgsl", isFoot = app.id == "foot")
@@ -1329,6 +1458,34 @@ class MainActivity : Activity() {
         val rootfs = rootfsManager.rootfsDirFor(mode)
         if (!rootfsManager.isInstalled(mode)) return
         val distro = AppCatalog.detectDistro(rootfs)
+
+        lastInstallError?.let { errMsg ->
+            val errCard = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = m3.shape(m3.errorContainer, 20f)
+                setPadding(m3.dp(16), m3.dp(12), m3.dp(12), m3.dp(12))
+            }
+            val errTv = TextView(this).apply {
+                text = errMsg
+                textSize = 12f
+                setTextColor(m3.onErrorContainer)
+            }
+            val dismissBtn = m3.makePillButton(this, "Dismiss", m3.surfaceContainer, m3.onSurface, padH = 12, padV = 6, textSp = 11f) {
+                lastInstallError = null
+                renderCurrentTab()
+            }
+            errCard.addView(errTv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = m3.dp(8)
+            })
+            errCard.addView(dismissBtn)
+            pageContent.addView(
+                errCard,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = m3.dp(12)
+                }
+            )
+        }
 
         installingPkgId = pkgId
         showBusy("Installing $displayName via ${distro.pkgManagerName}…", null)
@@ -1378,9 +1535,11 @@ class MainActivity : Activity() {
                     }
                     Log.i(TAG, "PKG_INSTALL_OK app=$pkgId mode=${mode.cliValue} distro=${distro.name}")
                     appendLog("Installed $displayName successfully!")
+                    lastInstallError = null
                 } else {
                     Log.e(TAG, "PKG_INSTALL_FAILED app=$pkgId exit=$exitCode")
                     appendLog("Install failed (exit=$exitCode).")
+                    lastInstallError = "Failed to install $displayName (exit=$exitCode). Check System → Diagnostics Log."
                 }
 
                 runOnUiThread {

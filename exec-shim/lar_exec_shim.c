@@ -776,6 +776,26 @@ static int prepare_exec_plan(
     int rc = resolve_virtual_symlinks(cwd, virtual_input, vpath, sizeof(vpath));
     if (rc < 0) return rc;
 
+    /*
+     * On Debian Testing (glibc >= 2.40), `/usr/sbin/ldconfig` is a statically linked PIE
+     * binary that invokes `SYS_rseq` (#293) before `main()`, which Android Zygote's seccomp
+     * filter kills with `SIGSYS` (exit 159), breaking `dpkg` `libc-bin` triggers. Rootless
+     * Mode always passes explicit `--library-path` to `ld-linux`, so redirect `ldconfig`
+     * cleanly to `/bin/true`.
+     */
+    if (s_eq(vpath, "/usr/sbin/ldconfig") ||
+        s_eq(vpath, "/sbin/ldconfig") ||
+        s_eq(vpath, "/usr/sbin/ldconfig.real") ||
+        s_eq(vpath, "/sbin/ldconfig.real")) {
+        char true_vpath[MAX_PATH];
+        if (resolve_virtual_symlinks("/", "/bin/true", true_vpath, sizeof(true_vpath)) == 0) {
+            size_t tlen = s_len(true_vpath);
+            if (tlen < sizeof(vpath)) {
+                mem_copy(vpath, true_vpath, tlen + 1);
+            }
+        }
+    }
+
     rc = join_rootfs(rootfs, vpath, plan->target_path, sizeof(plan->target_path));
     if (rc < 0) return rc;
 

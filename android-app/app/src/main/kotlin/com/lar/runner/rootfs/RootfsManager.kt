@@ -284,10 +284,11 @@ class RootfsManager(private val context: Context) {
     fun writeFootDefaults(rootfs: File, isDebian: Boolean) {
         val footCfgDir = File(rootfs, "root/.config/foot").apply { mkdirs() }
         val footIni = File(footCfgDir, "foot.ini")
-        if (!footIni.exists()) {
+        val needsUpgrade = footIni.isFile && !footIni.readText().contains("dpi-aware=")
+        if (!footIni.exists() || needsUpgrade) {
             val colorSection = if (isDebian) "[colors-dark]" else "[colors]"
             footIni.writeText(
-                "[main]\nfont=DejaVu Sans Mono:size=18\ninitial-window-mode=maximized\n\n" +
+                "[main]\nfont=DejaVu Sans Mono:size=16\ndpi-aware=no\npad=10x8\ninitial-window-mode=maximized\n\n" +
                     "$colorSection\nbackground=121318\nforeground=e6edf3\n"
             )
         }

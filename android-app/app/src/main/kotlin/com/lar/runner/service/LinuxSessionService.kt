@@ -392,6 +392,9 @@ class LinuxSessionService : Service() {
     private fun killRootfsDaemonsIfIdle(rootfs: File) {
         if (sessions.values.any { it.rootfs == rootfs } || pendingLaunches.get() > 0) return
         RuntimeLauncher.stopRootlessPulseAudio()
+        if (sessions.isEmpty() && pendingLaunches.get() == 0) {
+            RuntimeLauncher.stopVirglServer(File(filesDir, "run"))
+        }
         val su = launcher.findSuBinary()?.absolutePath
         val targetName = rootfs.name
         if (su != null && targetName == "rootfs-root") {

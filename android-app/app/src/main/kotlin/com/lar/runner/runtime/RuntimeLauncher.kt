@@ -26,6 +26,9 @@ class RuntimeLauncher(private val context: Context) {
         @Volatile
         private var rootlessPulseProcess: Process? = null
 
+        @Volatile
+        private var virglServerProcess: Process? = null
+
         fun stopRootlessPulseAudio() {
             val p = rootlessPulseProcess
             rootlessPulseProcess = null
@@ -39,6 +42,25 @@ class RuntimeLauncher(private val context: Context) {
                     if (p.isAlive) p.destroyForcibly()
                 } catch (_: Throwable) {
                 }
+            }
+        }
+
+        fun stopVirglServer(runDir: File? = null) {
+            val p = virglServerProcess
+            virglServerProcess = null
+            if (p != null && p.isAlive) {
+                try {
+                    p.destroy()
+                    val deadline = System.currentTimeMillis() + 300L
+                    while (p.isAlive && System.currentTimeMillis() < deadline) {
+                        Thread.sleep(20)
+                    }
+                    if (p.isAlive) p.destroyForcibly()
+                } catch (_: Throwable) {
+                }
+            }
+            if (runDir != null) {
+                File(runDir, "virgl-vtest").delete()
             }
         }
     }
@@ -57,6 +79,9 @@ class RuntimeLauncher(private val context: Context) {
 
     val zinkWsiSo: File
         get() = File(nativeLibDir, "liblar_zink_wsi.so")
+
+    val virglServerBin: File
+        get() = File(nativeLibDir, "libvirgl_server.so")
 
     val defaultRootfsDir: File
         get() = File(context.filesDir, "rootfs")
@@ -131,8 +156,57 @@ class RuntimeLauncher(private val context: Context) {
     }
 
     /**
+     * Ensures the built-in universal VirGL hardware GPU server (`libvirgl_server.so`) is
+     * listening on `<runDir>/virgl-vtest` so Mesa `GALLIUM_DRIVER=virpipe` bridges Linux
+     * OpenGL/GLES/WebRender/WebGL onto Android's native Mali/Xclipse/PowerVR/Adreno GPU.
+     */
+    fun ensureVirglServerRunning(): Boolean {
+        val bin = virglServerBin
+        if (!bin.isFile) return false
+        val sock = File(waylandRunDir, "virgl-vtest")
+        val existing = virglServerProcess
+        if (existing != null && existing.isAlive && sock.exists()) {
+            return true
+        }
+        stopVirglServer(waylandRunDir)
+        return try {
+            sock.delete()
+            val devNull = File("/dev/null")
+            val proc = ProcessBuilder(
+                bin.absolutePath,
+                "--use-egl-surfaceless",
+                "--use-gles",
+                "--socket-path",
+                sock.absolutePath
+            )
+                .redirectOutput(ProcessBuilder.Redirect.to(devNull))
+                .redirectError(ProcessBuilder.Redirect.to(devNull))
+                .start()
+            virglServerProcess = proc
+            val deadline = System.currentTimeMillis() + 1000L
+            while (!sock.exists() && proc.isAlive && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20)
+            }
+            if (sock.exists() && proc.isAlive) {
+                sock.setReadable(true, false)
+                sock.setWritable(true, false)
+                Log.i(TAG, "VirGL hardware GPU server listening at ${sock.absolutePath}")
+                true
+            } else {
+                Log.w(TAG, "VirGL server failed to bind ${sock.absolutePath}")
+                stopVirglServer(waylandRunDir)
+                false
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Failed to start VirGL server: ${t.message}")
+            stopVirglServer(waylandRunDir)
+            false
+        }
+    }
+
+    /**
      * Ensures Firefox ESR has system-wide GPU WebRender / WebGL / VA-API prefs enabled
-     * when Turnip GPU acceleration is active.
+     * when hardware GPU acceleration (Turnip+Zink or VirGL) is active.
      */
     private fun ensureFirefoxGpuPrefs(mode: ExecutionMode, rootfs: File, enableGpu: Boolean) {
         val prefDir = File(rootfs, "etc/firefox-esr")
@@ -265,11 +339,20 @@ class RuntimeLauncher(private val context: Context) {
         val vaapiStaged = ensureVaapiDriverStaged()
         val zinkWsiStaged = ensureZinkWsiStaged()
         val guestRunDir = if (mode == ExecutionMode.ROOTLESS) runDir else "/run/lar"
-        val turnipActive = enableTurnip && File("/dev/kgsl-3d0").exists() && DeviceProfile.findTurnipIcd(rootfs) != null
         val isGlibc = File(rootfs, "etc/debian_version").isFile
+        val virglReady = isGlibc && virglServerBin.isFile
+        val gpuBackend = DeviceProfile.resolveActiveGpuBackend(rootfs, enableTurnip, virglReady)
+        val virglGuestSock = if (gpuBackend == ActiveGpuBackend.VIRGL_GLES && enableWayland) {
+            // In Rootless Mode, lar_exec_shim.c maps `/run/lar/<name>` to `$LAR_RUN_DIR/<name>`.
+            "/run/lar/virgl-vtest"
+        } else {
+            null
+        }
 
         if (enableWayland) {
-            ensureFirefoxGpuPrefs(mode, rootfs, turnipActive && zinkWsiStaged && isGlibc)
+            val gpuAccelerated = (gpuBackend == ActiveGpuBackend.TURNIP_ZINK && zinkWsiStaged && isGlibc) ||
+                (gpuBackend == ActiveGpuBackend.VIRGL_GLES && virglGuestSock != null)
+            ensureFirefoxGpuPrefs(mode, rootfs, gpuAccelerated)
             if (mode == ExecutionMode.ROOTLESS) {
                 // Bind both same-path (`$runDir:$runDir`) for raw-syscall clients (VA-API VPU,
                 // Wayland SHM) and `/run/lar` so shared configs (`/etc/pulse/lar.pa`, `/etc/asound.conf`)
@@ -292,10 +375,10 @@ class RuntimeLauncher(private val context: Context) {
                 args += listOf("--env", "LIBVA_DRIVERS_PATH=$guestRunDir")
                 args += listOf("--env", "LAR_VPU_SOCKET=$guestRunDir/vpu-codec")
             }
-            if (turnipActive && zinkWsiStaged && isGlibc) {
+            if (gpuBackend == ActiveGpuBackend.TURNIP_ZINK && zinkWsiStaged && isGlibc) {
                 args += listOf("--env", "LD_PRELOAD=$guestRunDir/liblar_zink_wsi.so")
             }
-            for ((k, v) in DeviceProfile.universalGuestEnv(rootfs, enableTurnip, guestCommand)) {
+            for ((k, v) in DeviceProfile.universalGuestEnv(rootfs, enableTurnip, guestCommand, virglGuestSock)) {
                 args += listOf("--env", "$k=$v")
             }
         } else {
@@ -360,6 +443,13 @@ class RuntimeLauncher(private val context: Context) {
         val rootfsMgr = com.lar.runner.rootfs.RootfsManager(context)
         rootfsMgr.ensureAudioConfig(rootfs)
         rootfsMgr.ensureMediaConfig(rootfs)
+        if (File(rootfs, "usr/bin/foot").isFile) {
+            rootfsMgr.writeFootDefaults(rootfs, isDebian = File(rootfs, "etc/debian_version").isFile)
+        }
+        val gpuBackend = DeviceProfile.resolveActiveGpuBackend(rootfs, enableTurnip, virglServerBin.isFile)
+        if (gpuBackend == ActiveGpuBackend.VIRGL_GLES) {
+            ensureVirglServerRunning()
+        }
         // Auto-start PulseAudio daemon routed to Android AAudio if installed in the rootfs.
         val pulseBin = File(rootfs, "usr/bin/pulseaudio")
         val pulseSock = File(waylandRunDir, "pulse-native")

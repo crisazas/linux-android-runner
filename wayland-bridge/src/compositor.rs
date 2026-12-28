@@ -519,6 +519,7 @@ struct CompositorState {
     last_frame_tick: Instant,
     toplevel_to_window: HashMap<ObjectId, u64>,
     windows: HashMap<u64, ToplevelState>,
+    outputs: Vec<wl_output::WlOutput>,
     keyboards: Vec<wl_keyboard::WlKeyboard>,
     pointers: Vec<wl_pointer::WlPointer>,
     touches: Vec<wl_touch::WlTouch>,
@@ -570,6 +571,7 @@ impl CompositorState {
             last_frame_tick: Instant::now(),
             toplevel_to_window: HashMap::new(),
             windows: HashMap::new(),
+            outputs: Vec::new(),
             keyboards: Vec::new(),
             pointers: Vec::new(),
             touches: Vec::new(),
@@ -1256,6 +1258,7 @@ impl CompositorState {
             self.subsurface_order.retain(|id| id != &sid);
         }
 
+        self.outputs.retain(|r| r.is_alive());
         self.keyboards.retain(|r| r.is_alive());
         self.pointers.retain(|r| r.is_alive());
         self.touches.retain(|r| r.is_alive());
@@ -1357,6 +1360,24 @@ impl CompositorState {
                 height,
             } => {
                 if width > 0 && height > 0 {
+                    // Track orientation / display geometry updates (e.g. tablet rotation)
+                    // so wl_output, new windows, and popup clamping always match current bounds.
+                    if width != self.screen_width || height != self.screen_height {
+                        self.screen_width = width;
+                        self.screen_height = height;
+                        self.outputs.retain(|o| o.is_alive());
+                        for out in &self.outputs {
+                            out.mode(
+                                wl_output::Mode::Current | wl_output::Mode::Preferred,
+                                width,
+                                height,
+                                self.refresh_mhz,
+                            );
+                            if out.version() >= 2 {
+                                out.done();
+                            }
+                        }
+                    }
                     if let Some(win) = self.windows.get_mut(&window_id) {
                         if win.width != width || win.height != height {
                             win.width = width;
@@ -2392,11 +2413,13 @@ impl GlobalDispatch<wl_output::WlOutput, ()> for CompositorState {
         data_init: &mut DataInit<'_, Self>,
     ) {
         let output = data_init.init(resource, ());
+        let phys_w = ((state.screen_width.max(320) as i64 * 254) / 2400).max(50) as i32;
+        let phys_h = ((state.screen_height.max(320) as i64 * 254) / 2400).max(50) as i32;
         output.geometry(
             0,
             0,
-            68,
-            148,
+            phys_w,
+            phys_h,
             wl_output::Subpixel::Unknown,
             "Android".to_string(),
             "WaylandBridge".to_string(),
@@ -2412,6 +2435,7 @@ impl GlobalDispatch<wl_output::WlOutput, ()> for CompositorState {
             output.scale(1);
             output.done();
         }
+        state.outputs.push(output);
     }
 }
 

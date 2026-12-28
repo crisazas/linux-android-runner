@@ -17,7 +17,8 @@ data class CatalogApp(
     val alpinePackages: List<String>,
     val checkBinaries: List<String>,
     val launchCommand: List<String>? = null,
-    val runInTerminal: Boolean = false
+    val runInTerminal: Boolean = false,
+    val adrenoOnly: Boolean = false
 )
 
 /**
@@ -40,8 +41,16 @@ object AppCatalog {
             id = "firefox",
             name = "Firefox",
             category = "Browser",
-            description = "Full desktop web browser running natively on Wayland",
-            debianPackages = listOf("firefox-esr", "fonts-dejavu-core", "pulseaudio", "pulseaudio-utils"),
+            description = "Full desktop web browser running natively on Wayland with GPU acceleration",
+            debianPackages = listOf(
+                "firefox-esr",
+                "fonts-dejavu-core",
+                "pulseaudio",
+                "pulseaudio-utils",
+                "libgl1-mesa-dri",
+                "libegl-mesa0",
+                "libgles2"
+            ),
             alpinePackages = listOf("firefox", "font-dejavu", "fontconfig", "pulseaudio", "pulseaudio-utils"),
             checkBinaries = listOf("usr/bin/firefox-esr", "usr/bin/firefox"),
             launchCommand = listOf("/usr/bin/firefox-esr")
@@ -60,8 +69,8 @@ object AppCatalog {
             id = "mpv",
             name = "mpv Media Player",
             category = "Media",
-            description = "Hardware-friendly Wayland video and audio player",
-            debianPackages = listOf("mpv", "alsa-utils", "pulseaudio", "pulseaudio-utils"),
+            description = "Hardware-accelerated Wayland video & audio player (VPU VA-API + GPU)",
+            debianPackages = listOf("mpv", "alsa-utils", "pulseaudio", "pulseaudio-utils", "libgl1-mesa-dri", "libegl-mesa0"),
             alpinePackages = listOf("mpv", "alsa-utils", "pulseaudio", "pulseaudio-utils"),
             checkBinaries = listOf("usr/bin/mpv")
         ),
@@ -79,19 +88,33 @@ object AppCatalog {
             name = "GTK4 Demo",
             category = "GUI Demo",
             description = "Official GTK4 Wayland widgets and GPU renderer showcase",
-            debianPackages = listOf("gtk-4-examples", "fonts-dejavu-core"),
+            debianPackages = listOf("gtk-4-examples", "fonts-dejavu-core", "libgl1-mesa-dri", "libegl-mesa0"),
             alpinePackages = listOf("gtk4.0-demo", "font-dejavu"),
             checkBinaries = listOf("usr/bin/gtk4-demo"),
             launchCommand = listOf("/usr/bin/gtk4-demo")
+        ),
+        CatalogApp(
+            id = "mesa-gpu",
+            name = "Mesa Hardware GPU & WebGL",
+            category = "GPU",
+            description = "Universal OpenGL ES / WebGL / VirGL drivers & VA-API diagnostics (all GPUs)",
+            debianPackages = listOf("libgl1-mesa-dri", "libegl-mesa0", "libgles2", "mesa-utils-bin", "vainfo"),
+            alpinePackages = listOf("mesa-dri-gallium", "mesa-egl", "mesa-gles"),
+            checkBinaries = listOf(
+                "usr/lib/aarch64-linux-gnu/dri/swrast_dri.so",
+                "usr/lib/aarch64-linux-gnu/dri/libdril_dri.so",
+                "usr/lib/dri/swrast_dri.so"
+            )
         ),
         CatalogApp(
             id = "turnip-kgsl",
             name = "Mesa Turnip GPU (Vulkan 1.4)",
             category = "GPU",
             description = "Adreno KGSL hardware Vulkan + Zink OpenGL acceleration",
-            debianPackages = listOf("libvulkan1", "libdisplay-info3", "libdrm2", "libzstd1", "mesa-utils", "vulkan-tools"),
+            debianPackages = listOf("libvulkan1", "libdisplay-info3", "libdrm2", "libzstd1", "libgl1-mesa-dri", "libegl-mesa0", "mesa-utils", "vulkan-tools"),
             alpinePackages = listOf("vulkan-loader", "mesa-vulkan-freedreno", "vulkan-tools"),
-            checkBinaries = listOf("opt/turnip/lib/libvulkan_freedreno.so")
+            checkBinaries = listOf("opt/turnip/lib/libvulkan_freedreno.so"),
+            adrenoOnly = true
         ),
         CatalogApp(
             id = "mesa-demos",
@@ -100,7 +123,12 @@ object AppCatalog {
             description = "es2gears_wayland, glxinfo and vulkaninfo diagnostics",
             debianPackages = listOf("mesa-utils", "mesa-utils-bin", "vulkan-tools"),
             alpinePackages = listOf("mesa-demos", "vulkan-tools"),
-            checkBinaries = listOf("usr/bin/es2gears_wayland", "usr/bin/vulkaninfo", "usr/bin/glxinfo"),
+            checkBinaries = listOf(
+                "usr/bin/es2gears_wayland",
+                "usr/bin/es2gears_wayland.aarch64-linux-gnu",
+                "usr/bin/vulkaninfo",
+                "usr/bin/glxinfo"
+            ),
             launchCommand = listOf("/usr/bin/es2gears_wayland")
         ),
         CatalogApp(
@@ -170,11 +198,18 @@ object AppCatalog {
     fun resolveLaunchCommand(rootfs: File, app: CatalogApp): List<String>? {
         val base = app.launchCommand ?: return null
         // Match the actual installed binary (e.g. firefox vs firefox-esr)
-        val resolved = if (app.id == "firefox") {
-            if (File(rootfs, "usr/bin/firefox-esr").isFile) listOf("/usr/bin/firefox-esr")
-            else listOf("/usr/bin/firefox")
-        } else {
-            base
+        val resolved = when (app.id) {
+            "firefox" -> {
+                if (File(rootfs, "usr/bin/firefox-esr").isFile) listOf("/usr/bin/firefox-esr")
+                else listOf("/usr/bin/firefox")
+            }
+            "mesa-demos" -> {
+                if (File(rootfs, "usr/bin/es2gears_wayland").isFile) listOf("/usr/bin/es2gears_wayland")
+                else if (File(rootfs, "usr/bin/es2gears_wayland.aarch64-linux-gnu").isFile) {
+                    listOf("/usr/bin/es2gears_wayland.aarch64-linux-gnu")
+                } else base
+            }
+            else -> base
         }
         return if (app.runInTerminal && File(rootfs, "usr/bin/foot").isFile) {
             listOf("/usr/bin/foot") + resolved
@@ -188,6 +223,7 @@ object AppCatalog {
         return when (distro) {
             DistroKind.DEBIAN ->
                 "export DEBIAN_FRONTEND=noninteractive; " +
+                    "(dpkg --configure -a || true); " +
                     "(apt-get update || (rm -rf /var/lib/apt/lists/* && apt-get update)) && " +
                     "apt-get install -y --no-install-recommends $joined"
             DistroKind.ALPINE ->
