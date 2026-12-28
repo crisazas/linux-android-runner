@@ -110,6 +110,26 @@ mod imp {
             }
         }
 
+        pub fn present_ahb_buffer(
+            &self,
+            ahb: &std::sync::Arc<crate::ahb::AhbBuffer>,
+            token_id: u64,
+            flip_y: bool,
+            opaque: bool,
+            overlays: &[PopupOverlay<'_>],
+        ) -> bool {
+            let Ok(mut guard) = self.presenter.lock() else {
+                return false;
+            };
+            self.ensure_presenter(&mut guard);
+            match &mut *guard {
+                PresenterState::Egl(egl) => {
+                    egl.present_ahb(ahb, token_id, flip_y, opaque, overlays)
+                }
+                _ => false,
+            }
+        }
+
         pub fn present_dmabuf_buffer(
             &self,
             info: &DmabufPresentInfo,
@@ -294,6 +314,17 @@ mod imp {
             _overlays: &[PopupOverlay<'_>],
         ) -> bool {
             true
+        }
+
+        pub fn present_ahb_buffer(
+            &self,
+            _ahb: &std::sync::Arc<crate::ahb::AhbBuffer>,
+            _token_id: u64,
+            _flip_y: bool,
+            _opaque: bool,
+            _overlays: &[PopupOverlay<'_>],
+        ) -> bool {
+            false
         }
 
         pub fn present_dmabuf_buffer(

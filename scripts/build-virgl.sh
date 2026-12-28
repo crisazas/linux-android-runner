@@ -181,14 +181,277 @@ new_bw = """   uint32_t combined_reply[VTEST_HDR_SIZE + 1] = {
 if old_bw in s3:
     open(vtest_p, "w").write(s3.replace(old_bw, new_bw, 1))
 
-# Patch Venus vkr_device_memory.c for zero-copy Android AHardwareBuffer BLOB -> DMA-BUF
-# import/export on Mali/Xclipse/PowerVR/Adreno devices without /dev/udmabuf or GBM.
+# Generate thread-safe Android AHardwareBuffer sideband IPC helper (lar_ahb_ipc.h)
+# used by both VirGL GLES scanout (zero-copy AFBC AHB, no glReadPixels) and Venus Vulkan WSI.
+lar_ipc_p = os.path.join(root, "src/lar_ahb_ipc.h")
+open(lar_ipc_p, "w").write("""#ifndef LAR_AHB_IPC_H
+#define LAR_AHB_IPC_H
+
+#ifdef __ANDROID__
+#include <android/hardware_buffer.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#define LAR_AHB_OP_REGISTER   1u
+#define LAR_AHB_OP_UNREGISTER 2u
+#define LAR_AHB_OP_SET_FENCE  3u
+
+#define LAR_AHB_SHM_MAGIC0 0x5A52414Cu /* 'LARZ' */
+#define LAR_AHB_SHM_MAGIC1 0x31424841u /* 'AHB1' */
+
+typedef struct __attribute__((packed)) {
+   uint32_t op;
+   uint32_t flags;
+   uint64_t token_id;
+   uint32_t width;
+   uint32_t height;
+   uint64_t gen;
+} lar_ahb_msg_t;
+
+typedef struct __attribute__((packed)) {
+   uint32_t magic0;
+   uint32_t magic1;
+   uint64_t token_id;
+   uint32_t width;
+   uint32_t height;
+   uint32_t generation;
+   uint32_t flags;
+} lar_ahb_shm_magic_t;
+
+typedef struct {
+   pthread_mutex_t lock;
+   int fd;
+   uint64_t next_token;
+} lar_ahb_client_t;
+
+static inline bool lar_ahb_send_all(int fd, const void *buf, size_t len) {
+   const uint8_t *p = (const uint8_t *)buf;
+   while (len > 0) {
+      ssize_t n = send(fd, p, len, MSG_NOSIGNAL);
+      if (n < 0) {
+         if (errno == EINTR) continue;
+         return false;
+      }
+      if (n == 0) return false;
+      p += (size_t)n;
+      len -= (size_t)n;
+   }
+   return true;
+}
+
+static inline bool lar_ahb_recv_all(int fd, void *buf, size_t len) {
+   uint8_t *p = (uint8_t *)buf;
+   while (len > 0) {
+      ssize_t n = recv(fd, p, len, 0);
+      if (n < 0) {
+         if (errno == EINTR) continue;
+         return false;
+      }
+      if (n == 0) return false;
+      p += (size_t)n;
+      len -= (size_t)n;
+   }
+   return true;
+}
+
+static inline int lar_ahb_ensure_connected_locked(lar_ahb_client_t *c) {
+   if (c->fd >= 0) return c->fd;
+   const char *path = getenv("LAR_AHB_SOCK");
+   if (!path || !path[0]) return -1;
+   int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+   if (fd < 0) return -1;
+   struct sockaddr_un addr;
+   memset(&addr, 0, sizeof(addr));
+   addr.sun_family = AF_UNIX;
+   if (strlen(path) >= sizeof(addr.sun_path)) {
+      close(fd);
+      return -1;
+   }
+   strcpy(addr.sun_path, path);
+   if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+      close(fd);
+      return -1;
+   }
+   c->fd = fd;
+   return fd;
+}
+
+static inline void lar_ahb_disconnect_locked(lar_ahb_client_t *c) {
+   if (c->fd >= 0) {
+      close(c->fd);
+      c->fd = -1;
+   }
+}
+
+static inline uint64_t lar_ahb_register(lar_ahb_client_t *c,
+                                        AHardwareBuffer *ahb,
+                                        uint32_t width,
+                                        uint32_t height,
+                                        uint32_t flags) {
+   if (!ahb) return 0;
+   pthread_mutex_lock(&c->lock);
+   int fd = lar_ahb_ensure_connected_locked(c);
+   if (fd < 0) {
+      pthread_mutex_unlock(&c->lock);
+      return 0;
+   }
+   uint64_t tok = ++c->next_token;
+   lar_ahb_msg_t msg = {
+      .op = LAR_AHB_OP_REGISTER,
+      .flags = flags,
+      .token_id = tok,
+      .width = width,
+      .height = height,
+      .gen = 0,
+   };
+   uint8_t ack = 0;
+   if (!lar_ahb_send_all(fd, &msg, sizeof(msg)) ||
+       AHardwareBuffer_sendHandleToUnixSocket(ahb, fd) != 0 ||
+       !lar_ahb_recv_all(fd, &ack, 1) || ack != 1) {
+      lar_ahb_disconnect_locked(c);
+      pthread_mutex_unlock(&c->lock);
+      return 0;
+   }
+   pthread_mutex_unlock(&c->lock);
+   return tok;
+}
+
+static inline void lar_ahb_unregister(lar_ahb_client_t *c, uint64_t token_id) {
+   if (!token_id) return;
+   pthread_mutex_lock(&c->lock);
+   if (c->fd >= 0) {
+      lar_ahb_msg_t msg = {
+         .op = LAR_AHB_OP_UNREGISTER,
+         .flags = 0,
+         .token_id = token_id,
+         .width = 0,
+         .height = 0,
+         .gen = 0,
+      };
+      uint8_t ack = 0;
+      if (!lar_ahb_send_all(c->fd, &msg, sizeof(msg)) ||
+          !lar_ahb_recv_all(c->fd, &ack, 1)) {
+         lar_ahb_disconnect_locked(c);
+      }
+   }
+   pthread_mutex_unlock(&c->lock);
+}
+
+static inline bool lar_ahb_set_fence(lar_ahb_client_t *c,
+                                     uint64_t token_id,
+                                     uint64_t gen,
+                                     int fence_fd) {
+   if (!token_id) return false;
+   pthread_mutex_lock(&c->lock);
+   int fd = c->fd;
+   if (fd < 0) {
+      pthread_mutex_unlock(&c->lock);
+      return false;
+   }
+   lar_ahb_msg_t msg = {
+      .op = LAR_AHB_OP_SET_FENCE,
+      .flags = (fence_fd >= 0) ? 1u : 0u,
+      .token_id = token_id,
+      .width = 0,
+      .height = 0,
+      .gen = gen,
+   };
+   struct iovec iov = { .iov_base = &msg, .iov_len = sizeof(msg) };
+   struct msghdr mh;
+   memset(&mh, 0, sizeof(mh));
+   mh.msg_iov = &iov;
+   mh.msg_iovlen = 1;
+   union {
+      char buf[CMSG_SPACE(sizeof(int))];
+      struct cmsghdr align;
+   } u;
+   if (fence_fd >= 0) {
+      memset(&u, 0, sizeof(u));
+      mh.msg_control = u.buf;
+      mh.msg_controllen = sizeof(u.buf);
+      struct cmsghdr *cm = CMSG_FIRSTHDR(&mh);
+      cm->cmsg_level = SOL_SOCKET;
+      cm->cmsg_type = SCM_RIGHTS;
+      cm->cmsg_len = CMSG_LEN(sizeof(int));
+      memcpy(CMSG_DATA(cm), &fence_fd, sizeof(int));
+   }
+   ssize_t n;
+   do {
+      n = sendmsg(fd, &mh, MSG_NOSIGNAL);
+   } while (n < 0 && errno == EINTR);
+   bool ok = (n == (ssize_t)sizeof(msg));
+   if (!ok) {
+      lar_ahb_disconnect_locked(c);
+   }
+   pthread_mutex_unlock(&c->lock);
+   return ok;
+}
+
+#endif /* __ANDROID__ */
+#endif /* LAR_AHB_IPC_H */
+""")
+
+# Patch Venus vkr_image.h/.c and vkr_device_memory.h/.c for zero-copy Android AHardwareBuffer
+# (2D AHB for WSI swapchain images + BLOB fallback for generic Vulkan buffers)
+vkimg_h = os.path.join(root, "src/venus/vkr_image.h")
+si_h = open(vkimg_h).read()
+if "lar_width" not in si_h:
+    si_h = si_h.replace(
+        "struct vkr_image {\n   struct vkr_object base;\n};",
+        "struct vkr_image {\n   struct vkr_object base;\n   uint32_t lar_width;\n   uint32_t lar_height;\n   VkFormat lar_format;\n   VkImageTiling lar_tiling;\n};",
+        1,
+    )
+    open(vkimg_h, "w").write(si_h)
+
+vkimg_c = os.path.join(root, "src/venus/vkr_image.c")
+si_c = open(vkimg_c).read()
+if "lar_width" not in si_c:
+    si_c = si_c.replace(
+        "   vkr_image_create_and_add(dispatch->data, args);",
+        "   struct vkr_image *lar_img = vkr_image_create_and_add(dispatch->data, args);\n   if (lar_img && args->pCreateInfo) {\n      lar_img->lar_width = args->pCreateInfo->extent.width;\n      lar_img->lar_height = args->pCreateInfo->extent.height;\n      lar_img->lar_format = args->pCreateInfo->format;\n      lar_img->lar_tiling = args->pCreateInfo->tiling;\n   }",
+        1,
+    )
+    open(vkimg_c, "w").write(si_c)
+
+vkmem_h = os.path.join(root, "src/venus/vkr_device_memory.h")
+sm_h = open(vkmem_h).read()
+if "lar_ahb_token" not in sm_h:
+    sm_h = sm_h.replace(
+        "   struct AHardwareBuffer *ahb;",
+        "   struct AHardwareBuffer *ahb;\n   uint64_t lar_ahb_token;",
+        1,
+    )
+    open(vkmem_h, "w").write(sm_h)
+
 vkmem_p = os.path.join(root, "src/venus/vkr_device_memory.c")
 s5 = open(vkmem_p).read()
-if "vkr_fix_alloc_info_with_ahb_import" not in s5:
+if "lar_ahb_ipc.h" not in s5:
+    if '#include "vkr_image.h"' not in s5:
+        s5 = s5.replace('#include "vkr_physical_device.h"', '#include "vkr_image.h"\n#include "vkr_physical_device.h"\n#include "lar_ahb_ipc.h"', 1)
+    if "lar_ahb_token" not in s5:
+        s5 = s5.replace("   uint32_t valid_fd_types;", "   uint32_t valid_fd_types;\n   uint64_t lar_ahb_token;", 1)
+        s5 = s5.replace("   mem->ahb = blob_info.ahb.buffer;", "   mem->ahb = blob_info.ahb.buffer;\n   mem->lar_ahb_token = blob_info.lar_ahb_token;", 1)
+        s5 = s5.replace(
+            "   if (mem->ahb)\n      vkr_ahb_release(mem->ahb);",
+            "   if (mem->ahb)\n      vkr_ahb_release(mem->ahb);\n#ifdef __ANDROID__\n   if (mem->lar_ahb_token) {\n      lar_ahb_unregister(&vkr_lar_ahb_client, mem->lar_ahb_token);\n      mem->lar_ahb_token = 0;\n   }\n#endif",
+            1,
+        )
     ahb_helper = """#ifdef __ANDROID__
 #include <android/hardware_buffer.h>
 #include <dlfcn.h>
+
+static lar_ahb_client_t vkr_lar_ahb_client = {
+   .lock = PTHREAD_MUTEX_INITIALIZER,
+   .fd = -1,
+   .next_token = (2ULL << 40),
+};
 
 typedef struct {
    int version;
@@ -220,31 +483,97 @@ vkr_fix_alloc_info_with_ahb_import(struct vkr_device *dev,
    if (alloc_info->allocationSize > UINT32_MAX)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
-   const uint32_t req_size = align(alloc_info->allocationSize, getpagesize());
-   const AHardwareBuffer_Desc desc = {
-      .width = req_size,
-      .height = 1,
-      .layers = 1,
-      .format = AHARDWAREBUFFER_FORMAT_BLOB,
-      .usage = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
-               AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN |
-               AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER,
-   };
    AHardwareBuffer *ahb = NULL;
-   if (AHardwareBuffer_allocate(&desc, &ahb) != 0 || !ahb)
-      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   int raw_fd = -1;
+   off_t dma_buf_size = -1;
+   uint64_t reg_token = 0;
 
-   const vkr_android_native_handle_t *nh = pfn_get_nh(ahb);
-   int raw_fd = (nh && nh->numFds > 0) ? nh->data[0] : -1;
-   if (raw_fd < 0) {
-      AHardwareBuffer_release(ahb);
-      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   /* Fast path: when dedicating memory to a 2D RGBA/BGRA WSI swapchain image whose linear
+    * Vulkan rowPitch matches Android Gralloc's 2D AHardwareBuffer stride, allocate a 2D
+    * R8G8B8A8 AHB and register its inode with wayland-bridge for zero-copy EGLImageKHR. */
+   const VkMemoryDedicatedAllocateInfo *ded =
+      vkr_find_struct(alloc_info->pNext, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO);
+   if (ded && ded->image != VK_NULL_HANDLE) {
+      struct vkr_image *img = vkr_image_from_handle(ded->image);
+      if (img && img->lar_width >= 64 && img->lar_height >= 64 &&
+          (img->lar_format == VK_FORMAT_R8G8B8A8_UNORM ||
+           img->lar_format == VK_FORMAT_R8G8B8A8_SRGB ||
+           img->lar_format == VK_FORMAT_B8G8R8A8_UNORM ||
+           img->lar_format == VK_FORMAT_B8G8R8A8_SRGB)) {
+         VkImageSubresource subres = {
+            .aspectMask = (img->lar_tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
+                             ? VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT
+                             : VK_IMAGE_ASPECT_COLOR_BIT,
+            .mipLevel = 0,
+            .arrayLayer = 0,
+         };
+         VkSubresourceLayout layout;
+         memset(&layout, 0, sizeof(layout));
+         dev->proc_table.GetImageSubresourceLayout(
+            dev->base.handle.device, img->base.handle.image, &subres, &layout);
+
+         const AHardwareBuffer_Desc desc2d = {
+            .width = img->lar_width,
+            .height = img->lar_height,
+            .layers = 1,
+            .format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM,
+            .usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
+                     AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER |
+                     AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
+                     AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN,
+         };
+         AHardwareBuffer *ahb2d = NULL;
+         if (AHardwareBuffer_allocate(&desc2d, &ahb2d) == 0 && ahb2d) {
+            AHardwareBuffer_Desc actual;
+            memset(&actual, 0, sizeof(actual));
+            AHardwareBuffer_describe(ahb2d, &actual);
+            const vkr_android_native_handle_t *nh2d = pfn_get_nh(ahb2d);
+            int fd2d = (nh2d && nh2d->numFds > 0) ? nh2d->data[0] : -1;
+            off_t sz2d = (fd2d >= 0) ? lseek(fd2d, 0, SEEK_END) : -1;
+            if (fd2d >= 0 && sz2d >= (off_t)alloc_info->allocationSize &&
+                (layout.rowPitch == 0 || (uint64_t)actual.stride * 4ULL == (uint64_t)layout.rowPitch)) {
+               reg_token = lar_ahb_register(&vkr_lar_ahb_client, ahb2d,
+                                            img->lar_width, img->lar_height, 1u);
+               if (reg_token) {
+                  ahb = ahb2d;
+                  raw_fd = fd2d;
+                  dma_buf_size = sz2d;
+               } else {
+                  AHardwareBuffer_release(ahb2d);
+               }
+            } else {
+               AHardwareBuffer_release(ahb2d);
+            }
+         }
+      }
    }
 
-   const off_t dma_buf_size = lseek(raw_fd, 0, SEEK_END);
-   if (dma_buf_size < 0 || (uint64_t)dma_buf_size < alloc_info->allocationSize) {
-      AHardwareBuffer_release(ahb);
-      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   if (!ahb) {
+      const uint32_t req_size = align(alloc_info->allocationSize, getpagesize());
+      const AHardwareBuffer_Desc desc = {
+         .width = req_size,
+         .height = 1,
+         .layers = 1,
+         .format = AHARDWAREBUFFER_FORMAT_BLOB,
+         .usage = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
+                  AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN |
+                  AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER,
+      };
+      if (AHardwareBuffer_allocate(&desc, &ahb) != 0 || !ahb)
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+      const vkr_android_native_handle_t *nh = pfn_get_nh(ahb);
+      raw_fd = (nh && nh->numFds > 0) ? nh->data[0] : -1;
+      if (raw_fd < 0) {
+         AHardwareBuffer_release(ahb);
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      }
+
+      dma_buf_size = lseek(raw_fd, 0, SEEK_END);
+      if (dma_buf_size < 0 || (uint64_t)dma_buf_size < alloc_info->allocationSize) {
+         AHardwareBuffer_release(ahb);
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      }
    }
 
    int export_fd = os_dupfd_cloexec(raw_fd);
@@ -255,6 +584,8 @@ vkr_fix_alloc_info_with_ahb_import(struct vkr_device *dev,
          close(export_fd);
       if (vk_fd >= 0)
          close(vk_fd);
+      if (reg_token)
+         lar_ahb_unregister(&vkr_lar_ahb_client, reg_token);
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
 
@@ -262,11 +593,14 @@ vkr_fix_alloc_info_with_ahb_import(struct vkr_device *dev,
    if (result != VK_SUCCESS) {
       close(vk_fd);
       close(export_fd);
+      if (reg_token)
+         lar_ahb_unregister(&vkr_lar_ahb_client, reg_token);
       return result;
    }
 
    alloc_info->allocationSize = (VkDeviceSize)dma_buf_size;
    local_info->udmabuf_fd = export_fd;
+   local_info->lar_ahb_token = reg_token;
    local_info->fd = (VkImportMemoryFdInfoKHR){
       .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
       .pNext = alloc_info->pNext,
@@ -282,8 +616,13 @@ vkr_fix_alloc_info_with_ahb_import(struct vkr_device *dev,
 
 static VkResult
 vkr_fix_export_info("""
-    assert "static VkResult\nvkr_fix_export_info(" in s5
-    s5 = s5.replace("static VkResult\nvkr_fix_export_info(", ahb_helper, 1)
+    if "vkr_fix_alloc_info_with_ahb_import" in s5:
+        start_idx = s5.index("#ifdef __ANDROID__\n#include <android/hardware_buffer.h>")
+        end_idx = s5.index("static VkResult\nvkr_fix_export_info(")
+        s5 = s5[:start_idx] + ahb_helper + s5[end_idx + len("static VkResult\nvkr_fix_export_info("):]
+    else:
+        assert "static VkResult\nvkr_fix_export_info(" in s5
+        s5 = s5.replace("static VkResult\nvkr_fix_export_info(", ahb_helper, 1)
 
     old_exp = """   /* TODO: support AHB export allocation */
    return VK_ERROR_OUT_OF_DEVICE_MEMORY;"""
@@ -292,8 +631,8 @@ vkr_fix_export_info("""
       return vkr_fix_alloc_info_with_ahb_import(dev, alloc_info, local_info);
 #endif
    return VK_ERROR_OUT_OF_DEVICE_MEMORY;"""
-    assert old_exp in s5
-    s5 = s5.replace(old_exp, new_exp, 1)
+    if old_exp in s5:
+        s5 = s5.replace(old_exp, new_exp, 1)
 
     old_map = """   if (physical_dev->use_host_ptr_import)
       return vkr_fix_alloc_info_with_host_ptr_import(dev, alloc_info, local_info);"""
@@ -304,8 +643,8 @@ vkr_fix_export_info("""
    if (!support_export && physical_dev->EXT_external_memory_dma_buf)
       return vkr_fix_alloc_info_with_ahb_import(dev, alloc_info, local_info);
 #endif"""
-    assert old_map in s5
-    s5 = s5.replace(old_map, new_map, 1)
+    if old_map in s5 and "if (!support_export && physical_dev->EXT_external_memory_dma_buf)" not in s5:
+        s5 = s5.replace(old_map, new_map, 1)
     open(vkmem_p, "w").write(s5)
 
 # Optimize vrend_renderer.c hot readback/upload paths for ARM64 Android GPUs:
@@ -504,6 +843,249 @@ static bool do_readpixels(struct vrend_resource *res,
     s6 = s6.replace(old_rp_end, new_rp_end, 1)
 
     open(vrend_p, "w").write(s6)
+
+# Patch vrend_renderer.h + vrend_renderer.c for TRUE ZERO-COPY AHardwareBuffer scanout:
+# Back VIRGL_BIND_DISPLAY_TARGET / VIRGL_BIND_SCANOUT 2D RGBA/BGRA textures with an
+# Android AHardwareBuffer (USAGE_GPU_SAMPLED_IMAGE | USAGE_GPU_FRAMEBUFFER, AFBC-ready!),
+# register it once over LAR_AHB_SOCK, and bypass glReadPixels completely with an Android
+# EGL_SYNC_NATIVE_FENCE_ANDROID + 32-byte LARZ/AHB1 header.
+vrend_h = os.path.join(root, "src/vrend/vrend_renderer.h")
+s6h = open(vrend_h).read()
+if "lar_ahb_id" not in s6h:
+    s6h = s6h.replace(
+        "   bool gbm_direct_transfer;",
+        "   bool gbm_direct_transfer;\n#ifdef __ANDROID__\n   void *lar_ahb;\n   uint64_t lar_ahb_id;\n   uint32_t lar_ahb_gen;\n#endif",
+        1,
+    )
+    open(vrend_h, "w").write(s6h)
+
+s6 = open(vrend_p).read()
+if "vrend_resource_lar_ahb_init" not in s6:
+    lar_vrend_helpers = """#ifdef __ANDROID__
+#include <android/log.h>
+#include "lar_ahb_ipc.h"
+#ifndef EGL_NATIVE_BUFFER_ANDROID
+#define EGL_NATIVE_BUFFER_ANDROID 0x3140
+#endif
+#ifndef EGL_SYNC_NATIVE_FENCE_ANDROID
+#define EGL_SYNC_NATIVE_FENCE_ANDROID 0x3144
+#endif
+#ifndef EGL_IMAGE_PRESERVED_KHR
+#define EGL_IMAGE_PRESERVED_KHR 0x30D2
+#endif
+
+static lar_ahb_client_t vrend_lar_ahb_client = {
+   .lock = PTHREAD_MUTEX_INITIALIZER,
+   .fd = -1,
+   .next_token = (1ULL << 40),
+};
+
+typedef EGLClientBuffer (*lar_pfn_eglGetNativeClientBufferANDROID)(const AHardwareBuffer *);
+typedef EGLint (*lar_pfn_eglDupNativeFenceFDANDROID)(EGLDisplay, EGLSyncKHR);
+
+static lar_pfn_eglGetNativeClientBufferANDROID lar_eglGetNativeClientBufferANDROID = NULL;
+static lar_pfn_eglDupNativeFenceFDANDROID lar_eglDupNativeFenceFDANDROID = NULL;
+static bool lar_egl_procs_probed = false;
+
+static void lar_probe_egl_procs(void) {
+   if (lar_egl_procs_probed) return;
+   lar_eglGetNativeClientBufferANDROID =
+      (lar_pfn_eglGetNativeClientBufferANDROID)eglGetProcAddress("eglGetNativeClientBufferANDROID");
+   lar_eglDupNativeFenceFDANDROID =
+      (lar_pfn_eglDupNativeFenceFDANDROID)eglGetProcAddress("eglDupNativeFenceFDANDROID");
+   lar_egl_procs_probed = true;
+}
+
+static bool lar_format_is_scanout_rgba8(enum virgl_formats fmt, bool *out_opaque) {
+   switch (fmt) {
+   case VIRGL_FORMAT_B8G8R8A8_UNORM:
+   case VIRGL_FORMAT_B8G8R8A8_SRGB:
+   case VIRGL_FORMAT_R8G8B8A8_UNORM:
+   case VIRGL_FORMAT_R8G8B8A8_SRGB:
+      if (out_opaque) *out_opaque = false;
+      return true;
+   case VIRGL_FORMAT_B8G8R8X8_UNORM:
+   case VIRGL_FORMAT_B8G8R8X8_SRGB:
+   case VIRGL_FORMAT_R8G8B8X8_UNORM:
+   case VIRGL_FORMAT_R8G8B8X8_SRGB:
+      if (out_opaque) *out_opaque = true;
+      return true;
+   default:
+      return false;
+   }
+}
+
+static void vrend_resource_lar_ahb_init(struct vrend_resource *gr, enum virgl_formats format) {
+   if (!vrend_state.use_gles || !has_feature(feat_egl_image))
+      return;
+   if (gr->base.target != PIPE_TEXTURE_2D || gr->base.last_level != 0 ||
+       gr->base.nr_samples > 1 || gr->base.depth0 != 1 || gr->base.array_size != 1)
+      return;
+   if (gr->base.width0 < 64 || gr->base.height0 < 64)
+      return;
+   if (!(gr->base.bind & (VIRGL_BIND_DISPLAY_TARGET | VIRGL_BIND_SCANOUT)))
+      return;
+   if (!lar_format_is_scanout_rgba8(format, NULL))
+      return;
+
+   lar_probe_egl_procs();
+   if (!lar_eglGetNativeClientBufferANDROID)
+      return;
+   EGLDisplay dpy = eglGetCurrentDisplay();
+   if (dpy == EGL_NO_DISPLAY)
+      return;
+
+   AHardwareBuffer_Desc desc = {
+      .width = gr->base.width0,
+      .height = gr->base.height0,
+      .layers = 1,
+      .format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM,
+      .usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
+               AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER,
+   };
+   AHardwareBuffer *ahb = NULL;
+   if (AHardwareBuffer_allocate(&desc, &ahb) != 0 || !ahb)
+      return;
+
+   EGLClientBuffer cb = lar_eglGetNativeClientBufferANDROID(ahb);
+   if (!cb) {
+      AHardwareBuffer_release(ahb);
+      return;
+   }
+   const EGLint attrs[] = { EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE };
+   EGLImageKHR img = eglCreateImageKHR(dpy, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID, cb, attrs);
+   if (img == EGL_NO_IMAGE_KHR) {
+      AHardwareBuffer_release(ahb);
+      return;
+   }
+
+   uint64_t tok = lar_ahb_register(&vrend_lar_ahb_client, ahb, gr->base.width0, gr->base.height0, 0u);
+   if (!tok) {
+      eglDestroyImageKHR(dpy, img);
+      AHardwareBuffer_release(ahb);
+      return;
+   }
+
+   gr->lar_ahb = ahb;
+   gr->lar_ahb_id = tok;
+   gr->lar_ahb_gen = 0;
+   gr->egl_image = img;
+   gr->storage_bits |= VREND_STORAGE_EGL_IMAGE;
+   __android_log_print(ANDROID_LOG_INFO, "VirglZC",
+                       "AHB init tok=%llu %ux%u fmt=%u bind=0x%x y0top=%d",
+                       (unsigned long long)tok, gr->base.width0, gr->base.height0,
+                       (unsigned)format, (unsigned)gr->base.bind, (int)gr->y_0_top);
+}
+
+static void vrend_resource_lar_ahb_destroy(struct vrend_resource *res) {
+   if (!res->lar_ahb) return;
+   if (res->egl_image) {
+      EGLDisplay dpy = eglGetCurrentDisplay();
+      if (dpy != EGL_NO_DISPLAY)
+         eglDestroyImageKHR(dpy, (EGLImageKHR)res->egl_image);
+      res->egl_image = NULL;
+   }
+   if (res->lar_ahb_id) {
+      lar_ahb_unregister(&vrend_lar_ahb_client, res->lar_ahb_id);
+      res->lar_ahb_id = 0;
+   }
+   AHardwareBuffer_release((AHardwareBuffer *)res->lar_ahb);
+   res->lar_ahb = NULL;
+}
+
+static bool vrend_lar_ahb_zero_copy_transfer(struct vrend_resource *res,
+                                             const struct iovec *iov,
+                                             int num_iovs,
+                                             const struct vrend_transfer_info *info) {
+   if (!res->lar_ahb || !res->lar_ahb_id || !iov || num_iovs < 1 || !info || !info->box)
+      return false;
+   if (info->level != 0 || info->box->x != 0 || info->box->y != 0 ||
+       info->box->width != (int)res->base.width0 ||
+       info->box->height != (int)res->base.height0)
+      return false;
+   if (info->offset + sizeof(lar_ahb_shm_magic_t) > iov[0].iov_len)
+      return false;
+
+   EGLDisplay dpy = eglGetCurrentDisplay();
+   int fence_fd = -1;
+   if (dpy != EGL_NO_DISPLAY && lar_eglDupNativeFenceFDANDROID) {
+      EGLSyncKHR sync = eglCreateSyncKHR(dpy, EGL_SYNC_NATIVE_FENCE_ANDROID, NULL);
+      if (sync != EGL_NO_SYNC_KHR) {
+         glFlush();
+         fence_fd = lar_eglDupNativeFenceFDANDROID(dpy, sync);
+         eglDestroySyncKHR(dpy, sync);
+      }
+   }
+   if (fence_fd < 0) {
+      glFinish();
+   }
+
+   uint32_t gen = ++res->lar_ahb_gen;
+   bool sent = lar_ahb_set_fence(&vrend_lar_ahb_client, res->lar_ahb_id, (uint64_t)gen, fence_fd);
+   if (fence_fd >= 0)
+      close(fence_fd);
+   if (!sent) {
+      /* Sideband socket disconnected; fall back safely to real glReadPixels. */
+      return false;
+   }
+
+   bool opaque = false;
+   lar_format_is_scanout_rgba8(res->base.format, &opaque);
+   lar_ahb_shm_magic_t hdr = {
+      .magic0 = LAR_AHB_SHM_MAGIC0,
+      .magic1 = LAR_AHB_SHM_MAGIC1,
+      .token_id = res->lar_ahb_id,
+      .width = res->base.width0,
+      .height = res->base.height0,
+      .generation = gen,
+      .flags = (res->y_0_top ? 1u : 0u) | (opaque ? 2u : 0u),
+   };
+   memcpy((uint8_t *)iov[0].iov_base + info->offset, &hdr, sizeof(hdr));
+   return true;
+}
+#endif /* __ANDROID__ */
+
+static int vrend_resource_alloc_texture("""
+    assert "static int vrend_resource_alloc_texture(" in s6
+    s6 = s6.replace("static int vrend_resource_alloc_texture(", lar_vrend_helpers, 1)
+
+    old_alloc_hook = """      vrend_resource_d3d_init(gr, format);
+      vrend_resource_gbm_init(gr, format);"""
+    new_alloc_hook = """      vrend_resource_d3d_init(gr, format);
+      vrend_resource_gbm_init(gr, format);
+#ifdef __ANDROID__
+      if (!gr->egl_image)
+         vrend_resource_lar_ahb_init(gr, format);
+#endif"""
+    assert old_alloc_hook in s6
+    s6 = s6.replace(old_alloc_hook, new_alloc_hook, 1)
+
+    old_destroy_hook = """#ifdef WIN32
+   if (res->d3d_tex2d)
+      res->d3d_tex2d->lpVtbl->Release(res->d3d_tex2d);
+#endif"""
+    new_destroy_hook = """#ifdef WIN32
+   if (res->d3d_tex2d)
+      res->d3d_tex2d->lpVtbl->Release(res->d3d_tex2d);
+#endif
+#ifdef __ANDROID__
+   vrend_resource_lar_ahb_destroy(res);
+#endif"""
+    assert old_destroy_hook in s6
+    s6 = s6.replace(old_destroy_hook, new_destroy_hook, 1)
+
+    old_send_hook = """      if (can_readpixels)
+         ret = vrend_transfer_send_readpixels(ctx, res, iov, num_iovs, info);"""
+    new_send_hook = """#ifdef __ANDROID__
+      if (vrend_lar_ahb_zero_copy_transfer(res, iov, num_iovs, info))
+         return 0;
+#endif
+      if (can_readpixels)
+         ret = vrend_transfer_send_readpixels(ctx, res, iov, num_iovs, info);"""
+    assert old_send_hook in s6
+    s6 = s6.replace(old_send_hook, new_send_hook, 1)
+
+    open(vrend_p, "w").write(s6)
 PY
 
 cat > "${PREFIX}/lib/pkgconfig/egl.pc" << 'EOF'
@@ -532,7 +1114,7 @@ pkg-config = 'pkg-config'
 
 [built-in options]
 c_args = ['-O3', '-fPIC']
-c_link_args = ['-Wl,-z,max-page-size=16384']
+c_link_args = ['-Wl,-z,max-page-size=16384', '-landroid']
 
 [properties]
 pkg_config_libdir = '${PREFIX}/lib/pkgconfig'

@@ -176,6 +176,9 @@ impl CompositorHandle {
             })?;
 
         let root_relay = RootRelayHandle::start(socket_path.clone()).ok();
+        if let Some(run_dir) = socket_path.parent() {
+            ahb::ensure_ahb_sideband_server(&run_dir.join("lar-ahb.sock"));
+        }
 
         Ok(Self {
             tx,
@@ -978,19 +981,43 @@ impl CompositorState {
                     let byte_len =
                         (info.height.max(0) as usize).saturating_mul(info.stride.max(0) as usize);
                     if let Some(pixels) = pool_guards[*pool_idx].slice(info.offset, byte_len) {
+                        let mut ahb_overlay: Option<OverlaySource<'_>> = None;
+                        if pixels.len() >= 32 {
+                            let m0 = u32::from_le_bytes(pixels[0..4].try_into().unwrap());
+                            let m1 = u32::from_le_bytes(pixels[4..8].try_into().unwrap());
+                            if m0 == 0x5A52_414C && m1 == 0x3142_4841 {
+                                let tok = u64::from_le_bytes(pixels[8..16].try_into().unwrap());
+                                let ahb_w =
+                                    u32::from_le_bytes(pixels[16..20].try_into().unwrap()) as i32;
+                                let ahb_h =
+                                    u32::from_le_bytes(pixels[20..24].try_into().unwrap()) as i32;
+                                let ahb_flags =
+                                    u32::from_le_bytes(pixels[28..32].try_into().unwrap());
+                                if ahb_w == info.width && ahb_h == info.height {
+                                    if let Some(ahb_buf) = ahb::lookup_ahb_by_token(tok) {
+                                        ahb_overlay = Some(OverlaySource::Ahb {
+                                            ahb: ahb_buf,
+                                            token_id: tok,
+                                            flip_y: *flip_y ^ ((ahb_flags & 1) != 0),
+                                            opaque: (ahb_flags & 2) != 0,
+                                        });
+                                    }
+                                }
+                            }
+                        }
                         overlays.push(PopupOverlay {
                             surface_key: *surface_key,
                             x: *x,
                             y: *y,
                             width: info.width,
                             height: info.height,
-                            source: OverlaySource::Shm {
+                            source: ahb_overlay.unwrap_or(OverlaySource::Shm {
                                 pixels,
                                 stride: info.stride,
                                 format: info.format,
                                 damage: *damage,
                                 flip_y: *flip_y,
-                            },
+                            }),
                         });
                     }
                 }
@@ -1035,21 +1062,75 @@ impl CompositorState {
                     .map(|s| s.flip_y)
                     .unwrap_or(false);
                 if let Some(pixels) = pool_guards[pidx].slice(info.offset, byte_len) {
-                    let ok = native.present_shm_buffer(
-                        pixels,
-                        info.width,
-                        info.height,
-                        info.stride,
-                        info.format,
-                        main_damage,
-                        main_flip_y,
-                        &overlays,
-                    );
-                    if !ok {
-                        alog(&format!(
-                            "present_shm_buffer FAILED win={window_id} {}x{} stride={}",
-                            info.width, info.height, info.stride
-                        ));
+                    // Check for VirGL zero-copy AHardwareBuffer scanout token ('LARZ'/'AHB1').
+                    let mut presented_zero_copy = false;
+                    if pixels.len() >= 32 {
+                        let m0 = u32::from_le_bytes(pixels[0..4].try_into().unwrap());
+                        let m1 = u32::from_le_bytes(pixels[4..8].try_into().unwrap());
+                        if m0 == 0x5A52_414C && m1 == 0x3142_4841 {
+                            let tok = u64::from_le_bytes(pixels[8..16].try_into().unwrap());
+                            let ahb_w = u32::from_le_bytes(pixels[16..20].try_into().unwrap()) as i32;
+                            let ahb_h = u32::from_le_bytes(pixels[20..24].try_into().unwrap()) as i32;
+                            let ahb_flags = u32::from_le_bytes(pixels[28..32].try_into().unwrap());
+                            if ahb_w == info.width && ahb_h == info.height {
+                                if let Some(ahb_buf) = ahb::lookup_ahb_by_token(tok) {
+                                    let ahb_flip_y = (ahb_flags & 1) != 0;
+                                    let ahb_opaque = (ahb_flags & 2) != 0;
+                                    presented_zero_copy = native.present_ahb_buffer(
+                                        &ahb_buf,
+                                        tok,
+                                        main_flip_y ^ ahb_flip_y,
+                                        ahb_opaque,
+                                        &overlays,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    // Fast path: if the first overlay is a full-window zero-copy AHB subsurface
+                    // (e.g. Firefox MozContainer WebRender over GTK's transparent shell surface),
+                    // promote it directly to primary AHB presentation so we skip uploading the
+                    // static 10+ MB GTK background SHM buffer every single frame!
+                    if !presented_zero_copy && !overlays.is_empty() {
+                        if let OverlaySource::Ahb {
+                            ref ahb,
+                            token_id,
+                            flip_y,
+                            opaque,
+                        } = overlays[0].source
+                        {
+                            if overlays[0].x == 0
+                                && overlays[0].y == 0
+                                && overlays[0].width == info.width
+                                && overlays[0].height == info.height
+                            {
+                                presented_zero_copy = native.present_ahb_buffer(
+                                    ahb,
+                                    token_id,
+                                    flip_y,
+                                    opaque,
+                                    &overlays[1..],
+                                );
+                            }
+                        }
+                    }
+                    if !presented_zero_copy {
+                        let ok = native.present_shm_buffer(
+                            pixels,
+                            info.width,
+                            info.height,
+                            info.stride,
+                            info.format,
+                            main_damage,
+                            main_flip_y,
+                            &overlays,
+                        );
+                        if !ok {
+                            alog(&format!(
+                                "present_shm_buffer FAILED win={window_id} {}x{} stride={}",
+                                info.width, info.height, info.stride
+                            ));
+                        }
                     }
                 } else {
                     alog(&format!(

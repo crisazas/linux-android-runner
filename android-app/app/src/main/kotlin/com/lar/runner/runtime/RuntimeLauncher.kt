@@ -172,7 +172,7 @@ class RuntimeLauncher(private val context: Context) {
         return try {
             sock.delete()
             val devNull = File("/dev/null")
-            val proc = ProcessBuilder(
+            val pb = ProcessBuilder(
                 bin.absolutePath,
                 "--use-egl-surfaceless",
                 "--use-gles",
@@ -180,6 +180,8 @@ class RuntimeLauncher(private val context: Context) {
                 "--socket-path",
                 sock.absolutePath
             )
+            pb.environment()["LAR_AHB_SOCK"] = File(waylandRunDir, "lar-ahb.sock").absolutePath
+            val proc = pb
                 .redirectOutput(ProcessBuilder.Redirect.to(devNull))
                 .redirectError(ProcessBuilder.Redirect.to(devNull))
                 .start()
@@ -231,7 +233,7 @@ class RuntimeLauncher(private val context: Context) {
                 "// Managed by Linux Runner: enable VirGL Hardware WebRender, thread-safe WebGL, and MediaCodec VA-API.\n" +
                     "pref(\"gfx.webrender.all\", true);\n" +
                     "pref(\"gfx.webrender.software\", false);\n" +
-                    "pref(\"gfx.webrender.max-partial-present-rects\", 4);\n" +
+                    "pref(\"gfx.webrender.max-partial-present-rects\", 0);\n" +
                     "pref(\"webgl.force-enabled\", true);\n" +
                     "pref(\"webgl.use-canvas-render-thread\", false);\n" +
                     "pref(\"webgl.threadsafe-gl.force-disabled\", true);\n" +

@@ -76,6 +76,12 @@ pub enum OverlaySource<'a> {
         flip_y: bool,
     },
     Dmabuf(DmabufPresentInfo),
+    Ahb {
+        ahb: Arc<AhbBuffer>,
+        token_id: u64,
+        flip_y: bool,
+        opaque: bool,
+    },
 }
 
 pub struct PopupOverlay<'a> {
@@ -121,6 +127,7 @@ mod imp {
     type EGLContext = *mut c_void;
     type EGLSurface = *mut c_void;
     type EGLImageKHR = *mut c_void;
+    type EGLSyncKHR = *mut c_void;
     type EGLClientBuffer = *mut c_void;
     type EGLint = i32;
     type EGLenum = u32;
@@ -131,6 +138,7 @@ mod imp {
     const EGL_NO_CONTEXT: EGLContext = std::ptr::null_mut();
     const EGL_NO_SURFACE: EGLSurface = std::ptr::null_mut();
     const EGL_NO_IMAGE_KHR: EGLImageKHR = std::ptr::null_mut();
+    const EGL_NO_SYNC_KHR: EGLSyncKHR = std::ptr::null_mut();
     const EGL_FALSE: EGLBoolean = 0;
 
     const EGL_RED_SIZE: EGLint = 0x3024;
@@ -147,8 +155,10 @@ mod imp {
     const EGL_HEIGHT: EGLint = 0x3056;
     const EGL_EXTENSIONS: EGLint = 0x3055;
 
-    // EGL_EXT_image_dma_buf_import / modifiers + EGL_ANDROID_image_native_buffer
+    // EGL_EXT_image_dma_buf_import / modifiers + EGL_ANDROID_image_native_buffer + native fence
     const EGL_NATIVE_BUFFER_ANDROID: EGLenum = 0x3140;
+    const EGL_SYNC_NATIVE_FENCE_ANDROID: EGLenum = 0x3144;
+    const EGL_SYNC_NATIVE_FENCE_FD_ANDROID: EGLint = 0x3145;
     const EGL_IMAGE_PRESERVED_KHR: EGLint = 0x30D2;
     const EGL_TRUE: EGLint = 1;
     const EGL_LINUX_DMA_BUF_EXT: EGLenum = 0x3270;
@@ -195,6 +205,10 @@ mod imp {
     type FnEglDestroyImageKhr = unsafe extern "C" fn(EGLDisplay, EGLImageKHR) -> EGLBoolean;
     type FnGlEglImageTargetTexture2dOes = unsafe extern "C" fn(c_uint, EGLImageKHR);
     type FnEglGetNativeClientBufferAndroid = unsafe extern "C" fn(*const c_void) -> EGLClientBuffer;
+    type FnEglCreateSyncKhr =
+        unsafe extern "C" fn(EGLDisplay, EGLenum, *const EGLint) -> EGLSyncKHR;
+    type FnEglDestroySyncKhr = unsafe extern "C" fn(EGLDisplay, EGLSyncKHR) -> EGLBoolean;
+    type FnEglWaitSyncKhr = unsafe extern "C" fn(EGLDisplay, EGLSyncKHR, EGLint) -> EGLint;
 
     #[link(name = "EGL")]
     extern "C" {
@@ -345,10 +359,12 @@ mod imp {
         uniform int u_swizzle;\n\
         out vec4 o_color;\n\
         void main() {\n\
-            vec4 c = texture(u_tex, v_uv);\n\
-            if (u_swizzle == 1) { o_color = c.bgra; }\n\
-            else if (u_swizzle == 2) { o_color = vec4(c.bgr, 1.0); }\n\
-            else if (u_swizzle == 3) { o_color = vec4(c.rgb, 1.0); }\n\
+            vec2 uv = (u_swizzle >= 8) ? vec2(v_uv.x, 1.0 - v_uv.y) : v_uv;\n\
+            int sw = u_swizzle & 7;\n\
+            vec4 c = texture(u_tex, uv);\n\
+            if (sw == 1) { o_color = c.bgra; }\n\
+            else if (sw == 2) { o_color = vec4(c.bgr, 1.0); }\n\
+            else if (sw == 3) { o_color = vec4(c.rgb, 1.0); }\n\
             else { o_color = c; }\n\
         }\n\0";
 
@@ -396,6 +412,9 @@ mod imp {
         egl_destroy_image: Option<FnEglDestroyImageKhr>,
         gl_egl_image_target_tex2d: Option<FnGlEglImageTargetTexture2dOes>,
         egl_get_native_client_buffer: Option<FnEglGetNativeClientBufferAndroid>,
+        egl_create_sync: Option<FnEglCreateSyncKhr>,
+        egl_destroy_sync: Option<FnEglDestroySyncKhr>,
+        egl_wait_sync: Option<FnEglWaitSyncKhr>,
     }
 
     // SAFETY: Each EglPresenter is owned and invoked exclusively on the compositor thread.
@@ -562,6 +581,30 @@ mod imp {
                     >(p))
                 }
             };
+            let egl_create_sync = {
+                let p = eglGetProcAddress(b"eglCreateSyncKHR\0".as_ptr() as *const c_char);
+                if p.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<*const c_void, FnEglCreateSyncKhr>(p))
+                }
+            };
+            let egl_destroy_sync = {
+                let p = eglGetProcAddress(b"eglDestroySyncKHR\0".as_ptr() as *const c_char);
+                if p.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<*const c_void, FnEglDestroySyncKhr>(p))
+                }
+            };
+            let egl_wait_sync = {
+                let p = eglGetProcAddress(b"eglWaitSyncKHR\0".as_ptr() as *const c_char);
+                if p.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<*const c_void, FnEglWaitSyncKhr>(p))
+                }
+            };
 
             Some(Self {
                 display,
@@ -587,6 +630,9 @@ mod imp {
                 egl_destroy_image,
                 gl_egl_image_target_tex2d,
                 egl_get_native_client_buffer,
+                egl_create_sync,
+                egl_destroy_sync,
+                egl_wait_sync,
             })
         }
 
@@ -975,6 +1021,66 @@ mod imp {
                         glUniform1i(self.shm_u_swizzle, swizzle);
                         glDrawArrays(GL_TRIANGLES, 0, 3);
                     }
+                    OverlaySource::Ahb {
+                        ahb,
+                        token_id,
+                        flip_y,
+                        opaque,
+                    } => {
+                        if let (Some(create_img), Some(get_client_buf), Some(bind_img)) = (
+                            self.egl_create_image,
+                            self.egl_get_native_client_buffer,
+                            self.gl_egl_image_target_tex2d,
+                        ) {
+                            if self.ext_prog != 0 {
+                                let cache_key = *token_id | (1u64 << 63);
+                                let img = if let Some(&cached) = self.image_cache.get(&cache_key) {
+                                    Some(cached)
+                                } else {
+                                    let cb = get_client_buf(ahb.as_ptr());
+                                    if !cb.is_null() {
+                                        let attrs = [EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE];
+                                        let created = create_img(
+                                            self.display,
+                                            EGL_NO_CONTEXT,
+                                            EGL_NATIVE_BUFFER_ANDROID,
+                                            cb,
+                                            attrs.as_ptr(),
+                                        );
+                                        if created != EGL_NO_IMAGE_KHR {
+                                            if self.image_cache.len() > 64 {
+                                                self.clear_image_cache();
+                                            }
+                                            self.image_cache.insert(cache_key, created);
+                                            egl_log(&format!(
+                                                "ZERO-COPY VirGL AHB overlay EGLImageKHR cached tok={} {}x{}",
+                                                token_id, ahb.width, ahb.height
+                                            ));
+                                            Some(created)
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if let Some(img) = img {
+                                    if let Some(fence) = ahb.take_fence() {
+                                        self.wait_native_fence(fence);
+                                    }
+                                    glActiveTexture(GL_TEXTURE0);
+                                    glBindTexture(GL_TEXTURE_EXTERNAL_OES, self.ext_tex);
+                                    bind_img(GL_TEXTURE_EXTERNAL_OES, img);
+                                    let swizzle = (if *opaque { 3 } else { 0 })
+                                        | (if *flip_y { 8 } else { 0 });
+                                    glUseProgram(self.ext_prog);
+                                    glUniform1i(self.ext_u_tex, 0);
+                                    glUniform1i(self.ext_u_swizzle, swizzle);
+                                    glDrawArrays(GL_TRIANGLES, 0, 3);
+                                }
+                            }
+                        }
+                    }
                     OverlaySource::Dmabuf(db) => {
                         if let (Some(bind_img), true) =
                             (self.gl_egl_image_target_tex2d, self.ext_prog != 0)
@@ -1097,6 +1203,127 @@ mod imp {
         /// Zero-copy GPU presentation via cached `EGLImageKHR` (`EGL_NATIVE_BUFFER_ANDROID`
         /// for `AHardwareBuffer` or `EGL_EXT_image_dma_buf_import` for raw DMA-BUF) ->
         /// `GL_TEXTURE_EXTERNAL_OES`, with automatic linear mmap fallback.
+        unsafe fn wait_native_fence(&self, fence: std::os::fd::OwnedFd) {
+            use std::os::fd::IntoRawFd;
+            if let (Some(create_sync), Some(wait_sync), Some(destroy_sync)) =
+                (self.egl_create_sync, self.egl_wait_sync, self.egl_destroy_sync)
+            {
+                let raw_fd = fence.into_raw_fd();
+                let attrs = [EGL_SYNC_NATIVE_FENCE_FD_ANDROID, raw_fd, EGL_NONE];
+                let sync = create_sync(
+                    self.display,
+                    EGL_SYNC_NATIVE_FENCE_ANDROID,
+                    attrs.as_ptr(),
+                );
+                if sync != EGL_NO_SYNC_KHR {
+                    // EGL took ownership of raw_fd; insert pure GPU-side wait (zero CPU stall).
+                    wait_sync(self.display, sync, 0);
+                    destroy_sync(self.display, sync);
+                } else {
+                    libc::close(raw_fd);
+                }
+            }
+        }
+
+        /// Zero-copy GPU->GPU presentation of a VirGL/Venus `AHardwareBuffer` registered over
+        /// `lar-ahb.sock`. Zero `glReadPixels`, zero CPU swizzle, zero `glTexSubImage2D`.
+        pub fn present_ahb(
+            &mut self,
+            ahb: &Arc<AhbBuffer>,
+            token_id: u64,
+            flip_y: bool,
+            opaque: bool,
+            overlays: &[PopupOverlay<'_>],
+        ) -> bool {
+            let (Some(create_img), Some(get_client_buf), Some(bind_img)) = (
+                self.egl_create_image,
+                self.egl_get_native_client_buffer,
+                self.gl_egl_image_target_tex2d,
+            ) else {
+                return false;
+            };
+            if self.ext_prog == 0 || ahb.width <= 0 || ahb.height <= 0 {
+                return false;
+            }
+            let cache_key = token_id | (1u64 << 63);
+            unsafe {
+                if !self.make_current() {
+                    return false;
+                }
+                let img = if let Some(&cached) = self.image_cache.get(&cache_key) {
+                    cached
+                } else {
+                    let client_buf = get_client_buf(ahb.as_ptr());
+                    if client_buf.is_null() {
+                        return false;
+                    }
+                    let attrs = [EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE];
+                    let created = create_img(
+                        self.display,
+                        EGL_NO_CONTEXT,
+                        EGL_NATIVE_BUFFER_ANDROID,
+                        client_buf,
+                        attrs.as_ptr(),
+                    );
+                    if created == EGL_NO_IMAGE_KHR {
+                        egl_log(&format!(
+                            "ZERO-COPY VirGL AHB EGLImage FAILED err=0x{:x} tok={} {}x{}",
+                            eglGetError(),
+                            token_id,
+                            ahb.width,
+                            ahb.height
+                        ));
+                        return false;
+                    }
+                    if self.image_cache.len() > 64 {
+                        self.clear_image_cache();
+                    }
+                    self.image_cache.insert(cache_key, created);
+                    egl_log(&format!(
+                        "ZERO-COPY VirGL AHB EGLImageKHR cached tok={} {}x{}",
+                        token_id, ahb.width, ahb.height
+                    ));
+                    created
+                };
+
+                if let Some(fence) = ahb.take_fence() {
+                    self.wait_native_fence(fence);
+                }
+
+                let (surf_w, surf_h) = self.surface_size(ahb.width, ahb.height);
+                let (dst_x, dst_y_top, dst_w, dst_h) =
+                    compute_fit_rect(surf_w, surf_h, ahb.width, ahb.height);
+                if dst_x != 0 || dst_y_top != 0 || dst_w != surf_w || dst_h != surf_h {
+                    glViewport(0, 0, surf_w, surf_h);
+                    glClearColor(0.0, 0.0, 0.0, 1.0);
+                    glClear(GL_COLOR_BUFFER_BIT);
+                }
+                glViewport(dst_x, surf_h - dst_y_top - dst_h, dst_w, dst_h);
+
+                glActiveTexture(GL_TEXTURE0);
+                glBindTexture(GL_TEXTURE_EXTERNAL_OES, self.ext_tex);
+                bind_img(GL_TEXTURE_EXTERNAL_OES, img);
+
+                let swizzle = (if opaque { 3 } else { 0 }) | (if flip_y { 8 } else { 0 });
+                glUseProgram(self.ext_prog);
+                glUniform1i(self.ext_u_tex, 0);
+                glUniform1i(self.ext_u_swizzle, swizzle);
+                glDrawArrays(GL_TRIANGLES, 0, 3);
+                self.draw_overlays(
+                    overlays,
+                    surf_w,
+                    surf_h,
+                    dst_x,
+                    dst_y_top,
+                    dst_w,
+                    dst_h,
+                    ahb.width,
+                    ahb.height,
+                );
+                eglSwapBuffers(self.display, self.surface) != EGL_FALSE
+            }
+        }
+
         pub fn present_dmabuf(
             &mut self,
             info: &DmabufPresentInfo,
@@ -1377,6 +1604,17 @@ mod imp {
             _overlays: &[PopupOverlay<'_>],
         ) -> bool {
             true
+        }
+
+        pub fn present_ahb(
+            &mut self,
+            _ahb: &Arc<AhbBuffer>,
+            _token_id: u64,
+            _flip_y: bool,
+            _opaque: bool,
+            _overlays: &[PopupOverlay<'_>],
+        ) -> bool {
+            false
         }
 
         pub fn present_dmabuf(
