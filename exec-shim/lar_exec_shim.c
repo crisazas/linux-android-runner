@@ -67,6 +67,7 @@
 #if defined(__x86_64__)
 #define SYS_read 0
 #define SYS_close 3
+#define SYS_fstat 5
 #define SYS_ioctl 16
 #define SYS_pread64 17
 #define SYS_socket 41
@@ -138,6 +139,7 @@ static inline long sys_call6(long n, long a1, long a2, long a3, long a4, long a5
 #define SYS_pread64 67
 #define SYS_readlinkat 78
 #define SYS_newfstatat 79
+#define SYS_fstat 80
 #define SYS_exit 93
 #define SYS_socket 198
 #define SYS_bind 200
@@ -2116,6 +2118,9 @@ static int fast_fstatat_impl(int dirfd, const char *path, void *statbuf, int fla
         set_errno((int)(-r));
         return -1;
     }
+    if ((flags & AT_EMPTY_PATH) != 0) {
+        fix_stat_uids(statbuf);
+    }
     return 0;
 }
 
@@ -2147,6 +2152,30 @@ int fstatat(int dirfd, const char *path, void *statbuf, int flags) {
 __attribute__((visibility("default")))
 int fstatat64(int dirfd, const char *path, void *statbuf, int flags) {
     return fast_fstatat_impl(dirfd, path, statbuf, flags);
+}
+
+static int fast_fstat_impl(int fd, void *statbuf) {
+    if (!statbuf) {
+        set_errno(EFAULT);
+        return -1;
+    }
+    long r = sys_call2(SYS_fstat, fd, (long)statbuf);
+    if (r < 0) {
+        set_errno((int)(-r));
+        return -1;
+    }
+    fix_stat_uids(statbuf);
+    return 0;
+}
+
+__attribute__((visibility("default")))
+int fstat(int fd, void *statbuf) {
+    return fast_fstat_impl(fd, statbuf);
+}
+
+__attribute__((visibility("default")))
+int fstat64(int fd, void *statbuf) {
+    return fast_fstat_impl(fd, statbuf);
 }
 
 static int fast_openat_impl(int dirfd, const char *path, int flags, unsigned int mode) {

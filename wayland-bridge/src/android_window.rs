@@ -126,6 +126,7 @@ mod imp {
             }
         }
 
+        #[allow(clippy::too_many_arguments)]
         pub fn present_shm_buffer(
             &self,
             src: &[u8],
@@ -134,6 +135,7 @@ mod imp {
             stride: i32,
             format: ShmPixelFormat,
             damage: Option<DamageRect>,
+            flip_y: bool,
             overlays: &[PopupOverlay<'_>],
         ) -> bool {
             let Ok(mut guard) = self.presenter.lock() else {
@@ -142,7 +144,7 @@ mod imp {
             self.ensure_presenter(&mut guard);
             match &mut *guard {
                 PresenterState::Egl(egl) => {
-                    egl.present_shm(src, width, height, stride, format, damage, overlays)
+                    egl.present_shm(src, width, height, stride, format, damage, flip_y, overlays)
                 }
                 PresenterState::CpuFallback => {
                     self.present_shm_cpu(src, width, height, stride, format)
@@ -279,6 +281,7 @@ mod imp {
 
         pub fn evict_overlay_surface(&self, _surface_key: u64) {}
 
+        #[allow(clippy::too_many_arguments)]
         pub fn present_shm_buffer(
             &self,
             _src: &[u8],
@@ -287,6 +290,7 @@ mod imp {
             _stride: i32,
             _format: ShmPixelFormat,
             _damage: Option<DamageRect>,
+            _flip_y: bool,
             _overlays: &[PopupOverlay<'_>],
         ) -> bool {
             true

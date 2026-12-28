@@ -28,6 +28,7 @@ cp "${REPO_ROOT}/core-runtime/target/aarch64-linux-android/release/core-runtime"
 cp "${REPO_ROOT}/core-runtime/target/aarch64-linux-android/release/liblar_exec_shim.so" "${JNI_DIR}/liblar_exec_shim.so"
 cp "${REPO_ROOT}/core-runtime/target/aarch64-linux-android/release/liblar_spirv_stub.so" "${JNI_DIR}/liblar_spirv_stub.so"
 cp "${REPO_ROOT}/core-runtime/target/aarch64-linux-android/release/liblar_vaapi_drv.so" "${JNI_DIR}/liblar_vaapi_drv.so"
+cp "${REPO_ROOT}/core-runtime/target/aarch64-linux-android/release/liblar_zink_wsi.so" "${JNI_DIR}/liblar_zink_wsi.so"
 cp "${REPO_ROOT}/wayland-bridge/target/aarch64-linux-android/release/libwayland_bridge.so" "${JNI_DIR}/libwayland_bridge.so"
 
 echo "[build-android] Staged jniLibs/arm64-v8a:"

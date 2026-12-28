@@ -55,6 +55,9 @@ class RuntimeLauncher(private val context: Context) {
     val vaapiDriverSo: File
         get() = File(nativeLibDir, "liblar_vaapi_drv.so")
 
+    val zinkWsiSo: File
+        get() = File(nativeLibDir, "liblar_zink_wsi.so")
+
     val defaultRootfsDir: File
         get() = File(context.filesDir, "rootfs")
 
@@ -91,6 +94,80 @@ class RuntimeLauncher(private val context: Context) {
         } catch (t: Throwable) {
             Log.w(TAG, "Failed to stage VA-API driver: ${t.message}")
             false
+        }
+    }
+
+    /**
+     * Stages the Mesa Zink Wayland WSI presentation bridge (`liblar_zink_wsi.so`) into the shared
+     * runtime directory so OpenGL/EGL apps (Firefox Hardware WebRender, WebGL, GTK3, SDL) present
+     * Turnip GPU frames on KGSL devices without a kernel DRM render node.
+     */
+    fun ensureZinkWsiStaged(): Boolean {
+        val src = zinkWsiSo
+        if (!src.isFile) return false
+        val dst = File(waylandRunDir, "liblar_zink_wsi.so")
+        return try {
+            val srcBytes = src.readBytes()
+            val needsCopy = !dst.isFile ||
+                dst.length() != srcBytes.size.toLong() ||
+                !dst.readBytes().contentEquals(srcBytes)
+            if (needsCopy) {
+                val tmp = File(waylandRunDir, "liblar_zink_wsi.so.tmp")
+                tmp.writeBytes(srcBytes)
+                tmp.setReadable(true, false)
+                tmp.setExecutable(true, false)
+                if (!tmp.renameTo(dst)) {
+                    dst.delete()
+                    tmp.renameTo(dst)
+                }
+            }
+            dst.setReadable(true, false)
+            dst.setExecutable(true, false)
+            true
+        } catch (t: Throwable) {
+            Log.w(TAG, "Failed to stage Zink WSI bridge: ${t.message}")
+            false
+        }
+    }
+
+    /**
+     * Ensures Firefox ESR has system-wide GPU WebRender / WebGL / VA-API prefs enabled
+     * when Turnip GPU acceleration is active.
+     */
+    private fun ensureFirefoxGpuPrefs(mode: ExecutionMode, rootfs: File, enableGpu: Boolean) {
+        val prefDir = File(rootfs, "etc/firefox-esr")
+        if (!prefDir.isDirectory) return
+        val prefFile = File(prefDir, "99-lar-gpu.js")
+        val content = if (enableGpu) {
+            "// Managed by Linux Runner: enable Turnip + Zink Hardware WebRender, WebGL, and MediaCodec VA-API.\n" +
+                "pref(\"gfx.webrender.all\", true);\n" +
+                "pref(\"gfx.webrender.software\", false);\n" +
+                "pref(\"gfx.webrender.max-partial-present-rects\", 0);\n" +
+                "pref(\"webgl.force-enabled\", true);\n" +
+                "pref(\"layers.acceleration.force-enabled\", true);\n" +
+                "pref(\"media.ffmpeg.vaapi.enabled\", true);\n"
+        } else {
+            "// Managed by Linux Runner: software WebRender fallback (Turnip paused).\n" +
+                "pref(\"gfx.webrender.all\", false);\n" +
+                "pref(\"gfx.webrender.software\", true);\n"
+        }
+        try {
+            if (prefFile.isFile && prefFile.readText() == content) return
+            prefFile.writeText(content)
+            prefFile.setReadable(true, false)
+        } catch (_: Throwable) {
+            if (mode == ExecutionMode.ROOT) {
+                val su = findSuBinary() ?: return
+                try {
+                    val tmp = File(waylandRunDir, "99-lar-gpu.js")
+                    tmp.writeText(content)
+                    tmp.setReadable(true, false)
+                    val cmd = "cp ${shellQuote(tmp.absolutePath)} ${shellQuote(prefFile.absolutePath)} && chmod 644 ${shellQuote(prefFile.absolutePath)}"
+                    ProcessBuilder(su.absolutePath, "-c", cmd).start().waitFor(1500L, java.util.concurrent.TimeUnit.MILLISECONDS)
+                    tmp.delete()
+                } catch (_: Throwable) {
+                }
+            }
         }
     }
 
@@ -186,9 +263,13 @@ class RuntimeLauncher(private val context: Context) {
 
         val runDir = waylandRunDir.absolutePath
         val vaapiStaged = ensureVaapiDriverStaged()
+        val zinkWsiStaged = ensureZinkWsiStaged()
         val guestRunDir = if (mode == ExecutionMode.ROOTLESS) runDir else "/run/lar"
+        val turnipActive = enableTurnip && File("/dev/kgsl-3d0").exists() && DeviceProfile.findTurnipIcd(rootfs) != null
+        val isGlibc = File(rootfs, "etc/debian_version").isFile
 
         if (enableWayland) {
+            ensureFirefoxGpuPrefs(mode, rootfs, turnipActive && zinkWsiStaged && isGlibc)
             if (mode == ExecutionMode.ROOTLESS) {
                 // Bind both same-path (`$runDir:$runDir`) for raw-syscall clients (VA-API VPU,
                 // Wayland SHM) and `/run/lar` so shared configs (`/etc/pulse/lar.pa`, `/etc/asound.conf`)
@@ -210,6 +291,9 @@ class RuntimeLauncher(private val context: Context) {
                 args += listOf("--env", "LIBVA_DRIVER_NAME=lar")
                 args += listOf("--env", "LIBVA_DRIVERS_PATH=$guestRunDir")
                 args += listOf("--env", "LAR_VPU_SOCKET=$guestRunDir/vpu-codec")
+            }
+            if (turnipActive && zinkWsiStaged && isGlibc) {
+                args += listOf("--env", "LD_PRELOAD=$guestRunDir/liblar_zink_wsi.so")
             }
             for ((k, v) in DeviceProfile.universalGuestEnv(rootfs, enableTurnip, guestCommand)) {
                 args += listOf("--env", "$k=$v")

@@ -130,16 +130,13 @@ data class DeviceProfile(
                 "GLIBC_TUNABLES" to "glibc.pthread.rseq=0"
             )
 
-            // Gecko/Firefox EGL+Zink aborts on Android KGSL devices (even when an Android
-            // MSM /dev/dri/renderD128 display node exists, which is not a Turnip render node).
-            // Let Firefox/Gecko use its fast native Wayland Software WebRender path instead.
             val isGecko = guestCommand.any { arg ->
                 val name = File(arg).name.lowercase()
                 name.startsWith("firefox") || name.startsWith("librewolf") || name.startsWith("thunderbird")
             }
             val turnipIcd = findTurnipIcd(rootfs)
             val hasKgsl = File("/dev/kgsl-3d0").exists()
-            if (enableTurnip && hasKgsl && turnipIcd != null && !isGecko) {
+            if (enableTurnip && hasKgsl && turnipIcd != null) {
                 env += "LD_LIBRARY_PATH" to "/opt/turnip/lib"
                 env += "VK_DRIVER_FILES" to turnipIcd
                 env += "VK_ICD_FILENAMES" to turnipIcd
@@ -148,9 +145,17 @@ data class DeviceProfile(
                 env += "__GLX_VENDOR_LIBRARY_NAME" to "mesa"
                 // Disable UBWC so Wayland/Zink buffer sharing stays linear and clean across Adreno generations.
                 env += "TU_DEBUG" to "noubwc"
-                env += "GSK_RENDERER" to "vulkan"
+                if (isGecko) {
+                    // Enable Firefox/Gecko Hardware WebRender + WebGL via Mesa Zink + Turnip KGSL.
+                    env += "MOZ_WEBRENDER" to "1"
+                    env += "MOZ_ACCELERATED" to "1"
+                    env += "LIBGL_ALWAYS_SOFTWARE" to "0"
+                    env += "GSK_RENDERER" to "cairo"
+                } else {
+                    env += "GSK_RENDERER" to "vulkan"
+                }
             } else {
-                // Without a hardware Vulkan ICD (or for Gecko on KGSL-only), use fast CPU Wayland rendering.
+                // Without a hardware Vulkan ICD, use fast CPU Wayland rendering.
                 env += "GSK_RENDERER" to "cairo"
             }
             return env

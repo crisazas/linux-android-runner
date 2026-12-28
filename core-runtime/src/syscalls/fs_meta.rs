@@ -7,6 +7,10 @@ use crate::mem;
 use crate::seccomp::{self, SeccompNotif};
 use crate::syscalls::{SupervisorState, AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW};
 
+fn is_deleted_proc_target(bytes: &[u8]) -> bool {
+    bytes.ends_with(b" (deleted)")
+}
+
 /// Handle `fstat(fd, statbuf)` (used directly by glibc on aarch64 and x86_64).
 /// Uses zero heap allocations on the hot path so pipes, sockets, and PTYs continue immediately.
 pub fn handle_fstat(state: &SupervisorState, notif: &SeccompNotif) -> io::Result<()> {
@@ -27,9 +31,14 @@ pub fn handle_fstat(state: &SupervisorState, notif: &SeccompNotif) -> io::Result
             };
             if n > 0 && link_buf[0] == b'/' {
                 let target_bytes = &link_buf[..n as usize];
+                // Unlinked open fds ("... (deleted)", e.g. apt/gpgv temp files) have no path on disk:
+                // let the tracee execute native kernel fstat(fd) directly on its open inode!
+                if is_deleted_proc_target(target_bytes) {
+                    return seccomp::respond_continue(state.listener_fd, notif.id);
+                }
                 let target = Path::new(std::ffi::OsStr::from_bytes(target_bytes));
                 if state.vfs.is_inside_rootfs(target) {
-                    return stat_host_path(state, notif, target, statbuf_ptr, 0);
+                    return stat_host_path_or_continue(state, notif, target, statbuf_ptr, 0, true);
                 }
             }
         }
@@ -48,11 +57,15 @@ pub fn handle_newfstatat(state: &SupervisorState, notif: &SeccompNotif) -> io::R
         let s = mem::read_c_string(notif.pid, path_ptr, 4).unwrap_or_default();
         if s.is_empty() {
             // Operating on an open fd (glibc fstat on aarch64). If it points inside our
-            // rootfs or bind mounts (e.g. /run/lar), stat it here so st_uid/st_gid = 0.
+            // rootfs or bind mounts (e.g. /run/lar), stat it here so st_uid/st_gid = 0,
+            // falling back to native kernel fstat if unlinked (" (deleted)").
             let proc_fd = std::path::PathBuf::from(format!("/proc/{}/fd/{}", notif.pid, dirfd));
             if let Ok(target) = std::fs::read_link(&proc_fd) {
+                if is_deleted_proc_target(target.as_os_str().as_bytes()) {
+                    return seccomp::respond_continue(state.listener_fd, notif.id);
+                }
                 if state.vfs.is_inside_rootfs(&target) {
-                    return stat_host_path(state, notif, &target, statbuf_ptr, 0);
+                    return stat_host_path_or_continue(state, notif, &target, statbuf_ptr, 0, true);
                 }
             }
             return seccomp::respond_continue(state.listener_fd, notif.id);
@@ -109,6 +122,17 @@ fn stat_host_path(
     statbuf_ptr: u64,
     flags: i32,
 ) -> io::Result<()> {
+    stat_host_path_or_continue(state, notif, host_path, statbuf_ptr, flags, false)
+}
+
+fn stat_host_path_or_continue(
+    state: &SupervisorState,
+    notif: &SeccompNotif,
+    host_path: &Path,
+    statbuf_ptr: u64,
+    flags: i32,
+    continue_on_enoent: bool,
+) -> io::Result<()> {
     let c_host = match CString::new(host_path.as_os_str().as_bytes()) {
         Ok(c) => c,
         Err(_) => return seccomp::respond_errno(state.listener_fd, notif.id, libc::EINVAL),
@@ -130,6 +154,9 @@ fn stat_host_path(
         let errno = io::Error::last_os_error()
             .raw_os_error()
             .unwrap_or(libc::ENOENT);
+        if continue_on_enoent && (errno == libc::ENOENT || errno == libc::EACCES) {
+            return seccomp::respond_continue(state.listener_fd, notif.id);
+        }
         if (errno == libc::EACCES || errno == libc::ENOENT || errno == libc::EPERM)
             && (host_path == Path::new("/dev/dri/renderD128")
                 || host_path == Path::new("/sys/dev/char/226:128/device/drm"))
@@ -200,8 +227,19 @@ pub fn handle_statx(state: &SupervisorState, notif: &SeccompNotif) -> io::Result
         if s.is_empty() {
             let proc_fd = std::path::PathBuf::from(format!("/proc/{}/fd/{}", notif.pid, dirfd));
             if let Ok(target) = std::fs::read_link(&proc_fd) {
+                if is_deleted_proc_target(target.as_os_str().as_bytes()) {
+                    return seccomp::respond_continue(state.listener_fd, notif.id);
+                }
                 if state.vfs.is_inside_rootfs(&target) {
-                    return statx_host_path(state, notif, &target, flags & !AT_EMPTY_PATH, mask, statxbuf_ptr);
+                    return statx_host_path_or_continue(
+                        state,
+                        notif,
+                        &target,
+                        flags & !AT_EMPTY_PATH,
+                        mask,
+                        statxbuf_ptr,
+                        true,
+                    );
                 }
             }
             return seccomp::respond_continue(state.listener_fd, notif.id);
@@ -236,6 +274,18 @@ fn statx_host_path(
     mask: u32,
     statxbuf_ptr: u64,
 ) -> io::Result<()> {
+    statx_host_path_or_continue(state, notif, host_path, flags, mask, statxbuf_ptr, false)
+}
+
+fn statx_host_path_or_continue(
+    state: &SupervisorState,
+    notif: &SeccompNotif,
+    host_path: &Path,
+    flags: i32,
+    mask: u32,
+    statxbuf_ptr: u64,
+    continue_on_enoent: bool,
+) -> io::Result<()> {
     let c_host = match CString::new(host_path.as_os_str().as_bytes()) {
         Ok(c) => c,
         Err(_) => return seccomp::respond_errno(state.listener_fd, notif.id, libc::EINVAL),
@@ -258,6 +308,9 @@ fn statx_host_path(
         let errno = io::Error::last_os_error()
             .raw_os_error()
             .unwrap_or(libc::ENOENT);
+        if continue_on_enoent && (errno == libc::ENOENT || errno == libc::EACCES) {
+            return seccomp::respond_continue(state.listener_fd, notif.id);
+        }
         if (errno == libc::EACCES || errno == libc::ENOENT || errno == libc::EPERM)
             && (host_path == Path::new("/dev/dri/renderD128")
                 || host_path == Path::new("/sys/dev/char/226:128/device/drm"))

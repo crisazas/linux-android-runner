@@ -110,6 +110,9 @@ impl Vfs {
         guest_path: &str,
         follow_last_symlink: bool,
     ) -> io::Result<TranslatedPath> {
+        if guest_path.is_empty() {
+            return Err(io::Error::from_raw_os_error(libc::ENOENT));
+        }
         let initial = normalize_virtual_path(base_cwd, guest_path);
         if let Ok(pcache) = self.path_cache.read() {
             if let Some(hit) = pcache.get(&(follow_last_symlink, initial.clone())) {

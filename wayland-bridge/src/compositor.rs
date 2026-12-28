@@ -359,6 +359,7 @@ struct SurfaceState {
     has_damage: bool,
     pending_damage: Option<DamageRect>,
     last_damage: Option<DamageRect>,
+    flip_y: bool,
     current_buffer: Option<wl_buffer::WlBuffer>,
     pending_callbacks: Vec<wl_callback::WlCallback>,
     window_id: Option<u64>,
@@ -375,6 +376,7 @@ impl Default for SurfaceState {
             has_damage: false,
             pending_damage: None,
             last_damage: None,
+            flip_y: false,
             current_buffer: None,
             pending_callbacks: Vec::new(),
             window_id: None,
@@ -696,19 +698,38 @@ impl CompositorState {
         None
     }
 
+    fn collect_subsurfaces_recursive(
+        &self,
+        parent_sid: &ObjectId,
+        base_x: i32,
+        base_y: i32,
+        depth: usize,
+        out: &mut Vec<(ObjectId, i32, i32)>,
+    ) {
+        if depth >= 8 {
+            return;
+        }
+        for sub_id in &self.subsurface_order {
+            let Some(sub) = self.subsurfaces.get(sub_id) else {
+                continue;
+            };
+            if sub.parent_surface_id == *parent_sid {
+                let sid = sub.surface.id();
+                let sx = base_x.saturating_add(sub.x);
+                let sy = base_y.saturating_add(sub.y);
+                out.push((sid.clone(), sx, sy));
+                self.collect_subsurfaces_recursive(&sid, sx, sy, depth + 1, out);
+            }
+        }
+    }
+
     fn collect_overlay_specs(&self, window_id: u64) -> Vec<(ObjectId, i32, i32)> {
         let mut specs = Vec::new();
-        // 1. Child wl_subsurfaces (e.g. Firefox WebRender content surface, mpv video plane)
+        // 1. Recursive child wl_subsurfaces (handles nested trees like Firefox
+        //    GTK3 toplevel -> MozContainer subsurface -> WebRender EGL subsurface).
         if let Some(win) = self.windows.get(&window_id) {
             let root_sid = win.surface.id();
-            for sub_id in &self.subsurface_order {
-                let Some(sub) = self.subsurfaces.get(sub_id) else {
-                    continue;
-                };
-                if sub.parent_surface_id == root_sid {
-                    specs.push((sub.surface.id(), sub.x, sub.y));
-                }
-            }
+            self.collect_subsurfaces_recursive(&root_sid, 0, 0, 0, &mut specs);
         }
         // 2. Active xdg_popups (menus, dropdowns, tooltips) rendered on top of subsurfaces
         for &pid in &self.popup_order {
@@ -750,15 +771,64 @@ impl CompositorState {
         self.flush_frame_callbacks_now();
     }
 
+    fn buffer_dimensions(&self, buf: &wl_buffer::WlBuffer) -> Option<(i32, i32)> {
+        match self.buffers.get(&buf.id())? {
+            BufferBacking::Shm(info) => Some((info.width, info.height)),
+            BufferBacking::Dmabuf(db) => Some((db.width, db.height)),
+        }
+    }
+
+    fn find_primary_subsurface_buffer(
+        &self,
+        window_id: u64,
+    ) -> Option<(ObjectId, wl_buffer::WlBuffer, Option<DamageRect>)> {
+        let specs = self.collect_overlay_specs(window_id);
+        let mut best: Option<(i64, ObjectId, wl_buffer::WlBuffer, Option<DamageRect>)> = None;
+        for (sid, _ox, _oy) in specs {
+            let Some(surf) = self.surfaces.get(&sid) else {
+                continue;
+            };
+            // Only promote real subsurfaces (not transient popups).
+            if surf.subsurface_id.is_none() {
+                continue;
+            }
+            let Some(ref buf) = surf.current_buffer else {
+                continue;
+            };
+            let Some((w, h)) = self.buffer_dimensions(buf) else {
+                continue;
+            };
+            if w <= 2 || h <= 2 {
+                continue;
+            }
+            let area = (w as i64) * (h as i64);
+            if best.as_ref().map(|b| area > b.0).unwrap_or(true) {
+                best = Some((area, sid, buf.clone(), surf.last_damage));
+            }
+        }
+        best.map(|(_, sid, buf, dmg)| (sid, buf, dmg))
+    }
+
     fn present_window_latest(&self, window_id: u64) {
-        let Some(buf) = self
+        let main_buf = self
             .windows
             .get(&window_id)
-            .and_then(|w| w.last_buffer.clone())
-        else {
-            return;
+            .and_then(|w| w.last_buffer.clone());
+        let main_is_dummy = match main_buf.as_ref().and_then(|b| self.buffer_dimensions(b)) {
+            Some((w, h)) => w <= 2 || h <= 2,
+            None => true,
         };
-        self.present_buffer(window_id, &buf, None);
+        if main_is_dummy {
+            if let Some((promoted_sid, sub_buf, sub_dmg)) =
+                self.find_primary_subsurface_buffer(window_id)
+            {
+                self.present_buffer_ex(window_id, &sub_buf, sub_dmg, Some(&promoted_sid));
+                return;
+            }
+        }
+        if let Some(buf) = main_buf {
+            self.present_buffer_ex(window_id, &buf, None, None);
+        }
     }
 
     fn present_buffer(
@@ -766,6 +836,26 @@ impl CompositorState {
         window_id: u64,
         buffer: &wl_buffer::WlBuffer,
         main_damage: Option<DamageRect>,
+    ) {
+        if let Some((w, h)) = self.buffer_dimensions(buffer) {
+            if w <= 2 || h <= 2 {
+                if let Some((promoted_sid, sub_buf, sub_dmg)) =
+                    self.find_primary_subsurface_buffer(window_id)
+                {
+                    self.present_buffer_ex(window_id, &sub_buf, sub_dmg, Some(&promoted_sid));
+                    return;
+                }
+            }
+        }
+        self.present_buffer_ex(window_id, buffer, main_damage, None);
+    }
+
+    fn present_buffer_ex(
+        &self,
+        window_id: u64,
+        buffer: &wl_buffer::WlBuffer,
+        main_damage: Option<DamageRect>,
+        skip_overlay_sid: Option<&ObjectId>,
     ) {
         let Some(win) = self.windows.get(&window_id) else {
             return;
@@ -804,6 +894,7 @@ impl CompositorState {
                 info: &'a ShmBufferData,
                 pool_idx: usize,
                 damage: Option<DamageRect>,
+                flip_y: bool,
             },
             Dmabuf {
                 surface_key: u64,
@@ -815,6 +906,9 @@ impl CompositorState {
 
         let mut pending_overlays: Vec<PendingOverlay<'_>> = Vec::with_capacity(specs.len());
         for (sid, ox, oy) in &specs {
+            if skip_overlay_sid == Some(sid) {
+                continue;
+            }
             let Some(surf) = self.surfaces.get(sid) else {
                 continue;
             };
@@ -834,6 +928,7 @@ impl CompositorState {
                         info,
                         pool_idx: idx,
                         damage: surf.last_damage,
+                        flip_y: surf.flip_y,
                     });
                 }
                 BufferBacking::Dmabuf(db) => {
@@ -866,6 +961,7 @@ impl CompositorState {
                     info,
                     pool_idx,
                     damage,
+                    flip_y,
                 } => {
                     let byte_len =
                         (info.height.max(0) as usize).saturating_mul(info.stride.max(0) as usize);
@@ -881,6 +977,7 @@ impl CompositorState {
                                 stride: info.stride,
                                 format: info.format,
                                 damage: *damage,
+                                flip_y: *flip_y,
                             },
                         });
                     }
@@ -920,6 +1017,11 @@ impl CompositorState {
                 };
                 let byte_len =
                     (info.height.max(0) as usize).saturating_mul(info.stride.max(0) as usize);
+                let main_flip_y = skip_overlay_sid
+                    .and_then(|sid| self.surfaces.get(sid))
+                    .or_else(|| self.surfaces.get(&win.surface.id()))
+                    .map(|s| s.flip_y)
+                    .unwrap_or(false);
                 if let Some(pixels) = pool_guards[pidx].slice(info.offset, byte_len) {
                     let ok = native.present_shm_buffer(
                         pixels,
@@ -928,6 +1030,7 @@ impl CompositorState {
                         info.stride,
                         info.format,
                         main_damage,
+                        main_flip_y,
                         &overlays,
                     );
                     if !ok {
@@ -960,13 +1063,16 @@ impl CompositorState {
         }
     }
 
-    fn window_buffer_size(&self, win: &ToplevelState) -> (i32, i32) {
+    fn window_buffer_size(&self, window_id: u64, win: &ToplevelState) -> (i32, i32) {
         if let Some(ref buf) = win.last_buffer {
-            if let Some(backing) = self.buffers.get(&buf.id()) {
-                let (w, h) = match backing {
-                    BufferBacking::Shm(info) => (info.width, info.height),
-                    BufferBacking::Dmabuf(db) => (db.width, db.height),
-                };
+            if let Some((w, h)) = self.buffer_dimensions(buf) {
+                if w > 2 && h > 2 {
+                    return (w, h);
+                }
+            }
+        }
+        if let Some((_, sub_buf, _)) = self.find_primary_subsurface_buffer(window_id) {
+            if let Some((w, h)) = self.buffer_dimensions(&sub_buf) {
                 if w > 0 && h > 0 {
                     return (w, h);
                 }
@@ -982,7 +1088,7 @@ impl CompositorState {
         raw_y: f64,
     ) -> Option<(wl_surface::WlSurface, f64, f64, bool)> {
         let win = self.windows.get(&window_id)?;
-        let (buf_w, buf_h) = self.window_buffer_size(win);
+        let (buf_w, buf_h) = self.window_buffer_size(window_id, win);
         let (dst_x, dst_y, dst_w, dst_h) =
             compute_fit_rect(win.width.max(1), win.height.max(1), buf_w, buf_h);
         // Map Android SurfaceView pixels back into exact Linux surface coordinates so
@@ -1764,6 +1870,11 @@ impl Dispatch<wl_surface::WlSurface, ()> for CompositorState {
                 if let Some(s) = state.surfaces.get_mut(&surface.id()) {
                     s.pending_buffer = buffer;
                     s.has_pending_buffer = true;
+                }
+            }
+            wl_surface::Request::SetBufferTransform { transform } => {
+                if let Some(s) = state.surfaces.get_mut(&surface.id()) {
+                    s.flip_y = matches!(transform, WEnum::Value(wl_output::Transform::Flipped180));
                 }
             }
             wl_surface::Request::Damage {

@@ -73,6 +73,7 @@ pub enum OverlaySource<'a> {
         stride: i32,
         format: ShmPixelFormat,
         damage: Option<DamageRect>,
+        flip_y: bool,
     },
     Dmabuf(DmabufPresentInfo),
 }
@@ -327,10 +328,12 @@ mod imp {
         uniform int u_swizzle;\n\
         out vec4 o_color;\n\
         void main() {\n\
-            vec4 c = texture(u_tex, v_uv);\n\
-            if (u_swizzle == 1) { o_color = c.bgra; }\n\
-            else if (u_swizzle == 2) { o_color = vec4(c.bgr, 1.0); }\n\
-            else if (u_swizzle == 3) { o_color = vec4(c.rgb, 1.0); }\n\
+            vec2 uv = (u_swizzle >= 8) ? vec2(v_uv.x, 1.0 - v_uv.y) : v_uv;\n\
+            int sw = u_swizzle & 7;\n\
+            vec4 c = texture(u_tex, uv);\n\
+            if (sw == 1) { o_color = c.bgra; }\n\
+            else if (sw == 2) { o_color = vec4(c.bgr, 1.0); }\n\
+            else if (sw == 3) { o_color = vec4(c.rgb, 1.0); }\n\
             else { o_color = c; }\n\
         }\n\0";
 
@@ -604,6 +607,7 @@ mod imp {
             }
         }
 
+        #[allow(clippy::too_many_arguments)]
         pub fn present_shm(
             &mut self,
             src: &[u8],
@@ -612,6 +616,7 @@ mod imp {
             stride: i32,
             format: ShmPixelFormat,
             damage: Option<DamageRect>,
+            flip_y: bool,
             overlays: &[PopupOverlay<'_>],
         ) -> bool {
             if width <= 0 || height <= 0 || stride < width * 4 {
@@ -690,12 +695,15 @@ mod imp {
                 }
                 glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
 
-                let swizzle = match format {
+                let mut swizzle = match format {
                     ShmPixelFormat::Argb8888 => 1,
                     ShmPixelFormat::Xrgb8888 => 2,
                     ShmPixelFormat::Xbgr8888 => 3,
                     ShmPixelFormat::Abgr8888 => 0,
                 };
+                if flip_y {
+                    swizzle |= 8;
+                }
 
                 glUseProgram(self.shm_prog);
                 glUniform1i(self.shm_u_tex, 0);
@@ -865,6 +873,7 @@ mod imp {
                         stride,
                         format,
                         damage,
+                        flip_y,
                     } => {
                         if *stride < ov.width * 4 {
                             continue;
@@ -936,12 +945,15 @@ mod imp {
                         }
                         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
 
-                        let swizzle = match format {
+                        let mut swizzle = match format {
                             ShmPixelFormat::Argb8888 => 1,
                             ShmPixelFormat::Xrgb8888 => 2,
                             ShmPixelFormat::Xbgr8888 => 3,
                             ShmPixelFormat::Abgr8888 => 0,
                         };
+                        if *flip_y {
+                            swizzle |= 8;
+                        }
                         glUseProgram(self.shm_prog);
                         glUniform1i(self.shm_u_tex, 0);
                         glUniform1i(self.shm_u_swizzle, swizzle);
@@ -962,41 +974,99 @@ mod imp {
                                 continue;
                             }
                         }
-                        // Fallback: mmap linear dmabuf directly without extra heap Vec copy.
+                        // Fallback: persistent cached mmap + DMA_BUF_IOCTL_SYNC + cached GL texture
+                        // so linear Turnip/Zink dmabuf subsurfaces stay coherent with zero mmap churn.
                         let byte_len =
                             (db.height.max(0) as usize).saturating_mul(db.stride as usize);
                         let total_len = (db.offset as usize).saturating_add(byte_len);
                         if total_len == 0 {
                             continue;
                         }
-                        let ptr = libc::mmap(
-                            std::ptr::null_mut(),
-                            total_len,
-                            libc::PROT_READ,
-                            libc::MAP_SHARED,
-                            db.fd,
-                            0,
-                        );
-                        if ptr == libc::MAP_FAILED {
-                            continue;
-                        }
+                        const DMA_BUF_IOCTL_SYNC: libc::c_ulong = 0x4008_6200;
+                        const DMA_BUF_SYNC_READ: u64 = 1 << 0;
+                        const DMA_BUF_SYNC_START: u64 = 0 << 2;
+                        const DMA_BUF_SYNC_END: u64 = 1 << 2;
+                        let ptr = match self.dmabuf_map_cache.get(&db.buffer_key) {
+                            Some(entry) if entry.len >= total_len => entry.ptr,
+                            _ => {
+                                if let Some(old) = self.dmabuf_map_cache.remove(&db.buffer_key) {
+                                    libc::munmap(old.ptr, old.len);
+                                }
+                                if self.dmabuf_map_cache.len() >= 32 {
+                                    for (_, old) in self.dmabuf_map_cache.drain() {
+                                        libc::munmap(old.ptr, old.len);
+                                    }
+                                }
+                                let mapped = libc::mmap(
+                                    std::ptr::null_mut(),
+                                    total_len,
+                                    libc::PROT_READ,
+                                    libc::MAP_SHARED,
+                                    db.fd,
+                                    0,
+                                );
+                                if mapped == libc::MAP_FAILED {
+                                    continue;
+                                }
+                                self.dmabuf_map_cache.insert(
+                                    db.buffer_key,
+                                    MappedDmabuf {
+                                        ptr: mapped,
+                                        len: total_len,
+                                    },
+                                );
+                                mapped
+                            }
+                        };
+                        let mut sync_start: u64 = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ;
+                        libc::ioctl(db.fd, DMA_BUF_IOCTL_SYNC as _, &mut sync_start as *mut u64);
+
+                        let entry = self.overlay_tex_cache.entry(ov.surface_key).or_insert_with(|| {
+                            let mut t = 0u32;
+                            glGenTextures(1, &mut t);
+                            glBindTexture(GL_TEXTURE_2D, t);
+                            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                            CachedOverlayTex { tex: t, w: 0, h: 0 }
+                        });
                         glActiveTexture(GL_TEXTURE0);
-                        glBindTexture(GL_TEXTURE_2D, self.popup_tex);
+                        glBindTexture(GL_TEXTURE_2D, entry.tex);
                         glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
                         glPixelStorei(GL_UNPACK_ROW_LENGTH, (db.stride / 4) as c_int);
-                        glTexImage2D(
-                            GL_TEXTURE_2D,
-                            0,
-                            GL_RGBA as c_int,
-                            db.width,
-                            db.height,
-                            0,
-                            GL_RGBA,
-                            GL_UNSIGNED_BYTE,
-                            (ptr as *const u8).add(db.offset as usize) as *const c_void,
-                        );
+                        let src_ptr = (ptr as *const u8).add(db.offset as usize) as *const c_void;
+                        if entry.w != db.width || entry.h != db.height {
+                            glTexImage2D(
+                                GL_TEXTURE_2D,
+                                0,
+                                GL_RGBA as c_int,
+                                db.width,
+                                db.height,
+                                0,
+                                GL_RGBA,
+                                GL_UNSIGNED_BYTE,
+                                src_ptr,
+                            );
+                            entry.w = db.width;
+                            entry.h = db.height;
+                        } else {
+                            glTexSubImage2D(
+                                GL_TEXTURE_2D,
+                                0,
+                                0,
+                                0,
+                                db.width,
+                                db.height,
+                                GL_RGBA,
+                                GL_UNSIGNED_BYTE,
+                                src_ptr,
+                            );
+                        }
                         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-                        libc::munmap(ptr, total_len);
+                        let mut sync_end: u64 = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+                        libc::ioctl(db.fd, DMA_BUF_IOCTL_SYNC as _, &mut sync_end as *mut u64);
+
                         glUseProgram(self.shm_prog);
                         glUniform1i(self.shm_u_tex, 0);
                         glUniform1i(self.shm_u_swizzle, drm_to_swizzle(db.drm_format));
@@ -1148,6 +1218,7 @@ mod imp {
                 info.stride as i32,
                 fmt,
                 damage,
+                false,
                 overlays,
             );
             let mut sync_end: u64 = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
