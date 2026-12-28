@@ -874,12 +874,26 @@ static EGLBoolean swap_impl(
         real_eglQuerySurface(dpy, surf, EGL_WIDTH, &egl_w);
         real_eglQuerySurface(dpy, surf, EGL_HEIGHT, &egl_h);
     }
-    if (win_w > 0 && win_h > 0 && (egl_w != win_w || egl_h != win_h) && s->resize_skips < 2) {
-        /* Let Mesa perform an internal resize swap so FBO 0 reallocates to (win_w, win_h). */
-        s->resize_skips++;
-        wsi_log("resize pass-through #%d: egl=%dx%d win=%dx%d", s->resize_skips, egl_w, egl_h, win_w, win_h);
-        pthread_mutex_unlock(&g_lock);
-        return real_eglSwapBuffers(dpy, surf);
+    int probe_initial_resize = 0;
+    if (win_w > 2 && win_h > 2 && (egl_w != win_w || egl_h != win_h)) {
+        if (egl_w <= 2 || egl_h <= 2) {
+            /*
+             * Firefox creates 1x1 EGL windows (especially for static xdg_popup menus),
+             * resizes them via wl_egl_window_resize(win, W, H), renders Frame #1, and
+             * swaps once. Mesa's eglQuerySurface may still report 1x1 even though FBO 0
+             * was already rendered at (win_w, win_h). Try reading back (win_w, win_h)
+             * first so Frame #1 of a static popup is never discarded.
+             */
+            egl_w = win_w;
+            egl_h = win_h;
+            probe_initial_resize = 1;
+        } else if (s->resize_skips < 2) {
+            /* Dynamic resize of an already-sized window: let Mesa reallocate FBO 0. */
+            s->resize_skips++;
+            wsi_log("resize pass-through #%d: egl=%dx%d win=%dx%d", s->resize_skips, egl_w, egl_h, win_w, win_h);
+            pthread_mutex_unlock(&g_lock);
+            return real_eglSwapBuffers(dpy, surf);
+        }
     }
     s->resize_skips = 0;
 
@@ -945,6 +959,26 @@ static EGLBoolean swap_impl(
     }
     if (prev_read_fbo != 0 && real_glBindFramebuffer) {
         real_glBindFramebuffer(GL_READ_FRAMEBUFFER, (unsigned int)prev_read_fbo);
+    }
+
+    if (probe_initial_resize) {
+        /* Verify FBO 0 actually held rendered content outside the initial 2x2 corner. */
+        const uint32_t *u32 = (const uint32_t *)slot->data;
+        size_t total_px = (size_t)egl_w * (size_t)egl_h;
+        size_t step = total_px > 256 ? total_px / 256 : 1;
+        int has_content = 0;
+        for (size_t i = (size_t)egl_w * 2U; i < total_px; i += step) {
+            if (u32[i] != 0) {
+                has_content = 1;
+                break;
+            }
+        }
+        if (!has_content) {
+            wsi_log("initial resize probe empty (%dx%d), letting Mesa reallocate FBO 0", egl_w, egl_h);
+            pthread_mutex_unlock(&g_lock);
+            return real_eglSwapBuffers(dpy, surf);
+        }
+        wsi_log("initial resize probe HIT (%dx%d) on Frame #1!", egl_w, egl_h);
     }
 
     /* Commit to Wayland: zero-cost GPU Y-flip on wl_surface v2+, CPU row-flip on legacy v1. */

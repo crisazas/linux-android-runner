@@ -63,6 +63,17 @@ impl WindowEventCallback for JniWindowCallback {
         }
     }
 
+    fn on_toplevel_minimized(&self, window_id: u64) {
+        if let Ok(mut env) = self.vm.attach_current_thread() {
+            let _ = env.call_method(
+                self.listener.as_obj(),
+                "onToplevelMinimized",
+                "(J)V",
+                &[JValue::Long(window_id as jlong)],
+            );
+        }
+    }
+
     fn on_toplevel_closed(&self, window_id: u64) {
         if let Ok(mut env) = self.vm.attach_current_thread() {
             let _ = env.call_method(

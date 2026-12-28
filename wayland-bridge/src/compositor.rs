@@ -55,6 +55,7 @@ pub const POINTER_SCROLL: i32 = 3;
 pub trait WindowEventCallback: Send + Sync + 'static {
     fn on_toplevel_created(&self, window_id: u64, title: &str, app_id: &str);
     fn on_toplevel_title_changed(&self, window_id: u64, title: &str);
+    fn on_toplevel_minimized(&self, _window_id: u64) {}
     fn on_toplevel_closed(&self, window_id: u64);
     fn on_clipboard_changed(&self, _text: &str) {}
     fn on_cursor_changed(
@@ -731,7 +732,9 @@ impl CompositorState {
             let root_sid = win.surface.id();
             self.collect_subsurfaces_recursive(&root_sid, 0, 0, 0, &mut specs);
         }
-        // 2. Active xdg_popups (menus, dropdowns, tooltips) rendered on top of subsurfaces
+        // 2. Active xdg_popups (menus, dropdowns, tooltips) rendered on top of subsurfaces,
+        //    including any child wl_subsurfaces (Firefox WebRender renders popup menus
+        //    into a child EGL subsurface attached to the xdg_popup surface).
         for &pid in &self.popup_order {
             let Some(popup) = self.popups.get(&pid) else {
                 continue;
@@ -739,7 +742,11 @@ impl CompositorState {
             if popup.parent_window_id != window_id {
                 continue;
             }
-            specs.push((popup.surface.id(), popup.x - popup.geom_x, popup.y - popup.geom_y));
+            let px = popup.x - popup.geom_x;
+            let py = popup.y - popup.geom_y;
+            let psid = popup.surface.id();
+            specs.push((psid.clone(), px, py));
+            self.collect_subsurfaces_recursive(&psid, px, py, 0, &mut specs);
         }
         specs
     }
@@ -782,7 +789,10 @@ impl CompositorState {
         &self,
         window_id: u64,
     ) -> Option<(ObjectId, wl_buffer::WlBuffer, Option<DamageRect>)> {
-        let specs = self.collect_overlay_specs(window_id);
+        let win = self.windows.get(&window_id)?;
+        let mut specs = Vec::new();
+        // Only walk subsurfaces of the main toplevel (never transient xdg_popup subsurfaces).
+        self.collect_subsurfaces_recursive(&win.surface.id(), 0, 0, 0, &mut specs);
         let mut best: Option<(i64, ObjectId, wl_buffer::WlBuffer, Option<DamageRect>)> = None;
         for (sid, _ox, _oy) in specs {
             let Some(surf) = self.surfaces.get(&sid) else {
@@ -2920,11 +2930,15 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for CompositorState {
                     );
                 }
             }
-            xdg_surface::Request::SetWindowGeometry { x, y, .. } => {
+            xdg_surface::Request::SetWindowGeometry { x, y, width, height } => {
                 if let Some(&pid) = state.xdg_surface_to_popup.get(&xdg_surf.id()) {
                     if let Some(p) = state.popups.get_mut(&pid) {
                         p.geom_x = x;
                         p.geom_y = y;
+                        if width > 0 && height > 0 {
+                            p.width = width;
+                            p.height = height;
+                        }
                     }
                 }
             }
@@ -3034,6 +3048,12 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for CompositorState {
                 if let Some(win) = state.windows.get_mut(&window_id) {
                     win.app_id = app_id;
                 }
+            }
+            xdg_toplevel::Request::SetMaximized | xdg_toplevel::Request::UnsetMaximized => {
+                state.send_configure(window_id);
+            }
+            xdg_toplevel::Request::SetMinimized => {
+                state.callback.on_toplevel_minimized(window_id);
             }
             xdg_toplevel::Request::Destroy => {
                 state.toplevel_to_window.remove(&toplevel.id());

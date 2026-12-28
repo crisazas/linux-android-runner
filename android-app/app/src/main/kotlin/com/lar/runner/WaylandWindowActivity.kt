@@ -786,6 +786,10 @@ class WaylandWindowActivity : Activity(), WaylandBridge.WindowActivityCallbacks 
         updateWindowTitle(title)
     }
 
+    override fun onWindowMinimized() {
+        moveTaskToBack(true)
+    }
+
     override fun onWindowClosed() {
         finishAndRemoveTask()
     }
@@ -1158,8 +1162,8 @@ private class WaylandSurfaceView(
                     val velocityDpPerMs = (dist / density) / dt
                     val gain = (0.85f + min(velocityDpPerMs * 1.15f, 1.75f))
 
-                    cursorX = (cursorX + dx * gain).coerceIn(0f, w)
-                    cursorY = (cursorY + dy * gain).coerceIn(0f, h)
+                    cursorX = (cursorX + dx * gain).coerceIn(0f, (w - 1f).coerceAtLeast(0f))
+                    cursorY = (cursorY + dy * gain).coerceIn(0f, (h - 1f).coerceAtLeast(0f))
                     cursorOverlay.updatePosition(cursorX, cursorY, dragButtonHeld)
                     WaylandBridge.sendPointer(
                         windowId,
@@ -1198,20 +1202,24 @@ private class WaylandSurfaceView(
                     !scrollMoved
                 ) {
                     val btn = if (maxPointers >= 2) WaylandBridge.BTN_RIGHT else WaylandBridge.BTN_LEFT
+                    val clickX = cursorX
+                    val clickY = cursorY
                     WaylandBridge.sendPointer(
                         windowId,
                         WaylandBridge.POINTER_BUTTON_DOWN,
-                        cursorX,
-                        cursorY,
+                        clickX,
+                        clickY,
                         button = btn
                     )
-                    WaylandBridge.sendPointer(
-                        windowId,
-                        WaylandBridge.POINTER_BUTTON_UP,
-                        cursorX,
-                        cursorY,
-                        button = btn
-                    )
+                    handler.postDelayed({
+                        WaylandBridge.sendPointer(
+                            windowId,
+                            WaylandBridge.POINTER_BUTTON_UP,
+                            clickX,
+                            clickY,
+                            button = btn
+                        )
+                    }, 24L)
                     if (btn == WaylandBridge.BTN_LEFT) {
                         lastTapUpMs = now
                     }

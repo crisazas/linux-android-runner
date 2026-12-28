@@ -47,6 +47,7 @@ object WaylandBridge {
 
     interface WindowActivityCallbacks {
         fun onTitleChanged(title: String)
+        fun onWindowMinimized() {}
         fun onWindowClosed()
         fun onCursorChanged(bitmap: Bitmap?, hotspotX: Int, hotspotY: Int) {}
     }
@@ -134,6 +135,14 @@ object WaylandBridge {
                 windowTitles[windowId] = title
                 mainHandler.post {
                     activeActivities[windowId]?.onTitleChanged(title)
+                }
+            }
+
+            @Suppress("unused")
+            fun onToplevelMinimized(windowId: Long) {
+                Log.i(TAG, "onToplevelMinimized id=$windowId")
+                mainHandler.post {
+                    activeActivities[windowId]?.onWindowMinimized()
                 }
             }
 
