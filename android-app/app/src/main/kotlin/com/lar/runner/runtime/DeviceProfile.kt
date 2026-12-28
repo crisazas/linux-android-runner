@@ -259,6 +259,9 @@ data class DeviceProfile(
                     env += "LIBGL_ALWAYS_SOFTWARE" to "1"
                     env += "GALLIUM_DRIVER" to "virpipe"
                     env += "VTEST_SOCKET_NAME" to virglSocketGuestPath!!
+                    // Upstream Mesa virgl_vtest_winsys does not lock its Unix socket across threads;
+                    // keep Mesa's background glthread disabled to prevent socket stream desync.
+                    env += "MESA_GLTHREAD" to "false"
                     if (isGecko) {
                         env += "MOZ_WEBRENDER" to "1"
                         env += "MOZ_ACCELERATED" to "1"

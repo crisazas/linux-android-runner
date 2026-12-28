@@ -104,6 +104,34 @@ if "#elif defined(HAVE_EPOXY_EGL_H)" not in s2:
         1,
     )
     open(winsys_p, "w").write(s2)
+
+# Keep vtest socket alive on benign guest GL command errors (matching QEMU virtio-gpu),
+# rather than disconnecting the client and triggering Mesa virpipe abort().
+vtest_p = os.path.join(root, "vtest/vtest_renderer.c")
+s3 = open(vtest_p).read()
+old_submit = """   ret = virgl_renderer_submit_cmd(cbuf, ctx->ctx_id, length_dw);
+
+   free(cbuf);
+   if (ret)
+      return -1;"""
+new_submit = """   ret = virgl_renderer_submit_cmd(cbuf, ctx->ctx_id, length_dw);
+
+   free(cbuf);
+   if (ret) {
+      /* Command packet was fully framed and consumed; keep the vtest socket alive. */
+      vtest_create_implicit_fence(&renderer);
+      return 0;
+   }"""
+if old_submit in s3:
+    open(vtest_p, "w").write(s3.replace(old_submit, new_submit, 1))
+
+# Log command name on unexpected dispatch failures for easier diagnostics.
+vserv_p = os.path.join(root, "vtest/vtest_server.c")
+s4 = open(vserv_p).read()
+old_disp = "   if (ret < 0) {\n      return VTEST_CLIENT_ERROR_COMMAND_DISPATCH;\n   }"
+new_disp = '   if (ret < 0) {\n      fprintf(stderr, "vtest dispatch error: cmd=%s len=%u ret=%d\\n", cmd->name, header[0], ret);\n      return VTEST_CLIENT_ERROR_COMMAND_DISPATCH;\n   }'
+if old_disp in s4:
+    open(vserv_p, "w").write(s4.replace(old_disp, new_disp, 1))
 PY
 
 cat > "${PREFIX}/lib/pkgconfig/egl.pc" << 'EOF'

@@ -208,22 +208,41 @@ class RuntimeLauncher(private val context: Context) {
      * Ensures Firefox ESR has system-wide GPU WebRender / WebGL / VA-API prefs enabled
      * when hardware GPU acceleration (Turnip+Zink or VirGL) is active.
      */
-    private fun ensureFirefoxGpuPrefs(mode: ExecutionMode, rootfs: File, enableGpu: Boolean) {
+    private fun ensureFirefoxGpuPrefs(mode: ExecutionMode, rootfs: File, gpuBackend: ActiveGpuBackend) {
         val prefDir = File(rootfs, "etc/firefox-esr")
         if (!prefDir.isDirectory) return
         val prefFile = File(prefDir, "99-lar-gpu.js")
-        val content = if (enableGpu) {
-            "// Managed by Linux Runner: enable Turnip + Zink Hardware WebRender, WebGL, and MediaCodec VA-API.\n" +
-                "pref(\"gfx.webrender.all\", true);\n" +
-                "pref(\"gfx.webrender.software\", false);\n" +
-                "pref(\"gfx.webrender.max-partial-present-rects\", 0);\n" +
-                "pref(\"webgl.force-enabled\", true);\n" +
-                "pref(\"layers.acceleration.force-enabled\", true);\n" +
-                "pref(\"media.ffmpeg.vaapi.enabled\", true);\n"
-        } else {
-            "// Managed by Linux Runner: software WebRender fallback (Turnip paused).\n" +
-                "pref(\"gfx.webrender.all\", false);\n" +
-                "pref(\"gfx.webrender.software\", true);\n"
+        val content = when (gpuBackend) {
+            ActiveGpuBackend.TURNIP_ZINK -> {
+                "// Managed by Linux Runner: enable Turnip + Zink Hardware WebRender, WebGL, and MediaCodec VA-API.\n" +
+                    "pref(\"gfx.webrender.all\", true);\n" +
+                    "pref(\"gfx.webrender.software\", false);\n" +
+                    "pref(\"gfx.webrender.max-partial-present-rects\", 0);\n" +
+                    "pref(\"webgl.force-enabled\", true);\n" +
+                    "pref(\"layers.acceleration.force-enabled\", true);\n" +
+                    "pref(\"media.ffmpeg.vaapi.enabled\", true);\n"
+            }
+            ActiveGpuBackend.VIRGL_GLES -> {
+                // Upstream Mesa virgl_vtest_winsys shares one unlocked Unix socket per EGLDisplay.
+                // Run WebGL on WebRender's Renderer thread (webgl.use-canvas-render-thread=false)
+                // and mark GL non-threadsafe so WebRender + WebGL share the Mali/VirGL GPU cleanly
+                // with zero multi-thread socket stream desynchronization.
+                "// Managed by Linux Runner: enable VirGL Hardware WebRender, thread-safe WebGL, and MediaCodec VA-API.\n" +
+                    "pref(\"gfx.webrender.all\", true);\n" +
+                    "pref(\"gfx.webrender.software\", false);\n" +
+                    "pref(\"gfx.webrender.max-partial-present-rects\", 0);\n" +
+                    "pref(\"webgl.force-enabled\", true);\n" +
+                    "pref(\"webgl.use-canvas-render-thread\", false);\n" +
+                    "pref(\"webgl.threadsafe-gl.force-disabled\", true);\n" +
+                    "pref(\"gfx.canvas.accelerated\", false);\n" +
+                    "pref(\"layers.acceleration.force-enabled\", true);\n" +
+                    "pref(\"media.ffmpeg.vaapi.enabled\", true);\n"
+            }
+            ActiveGpuBackend.SOFTWARE -> {
+                "// Managed by Linux Runner: software WebRender fallback (GPU paused).\n" +
+                    "pref(\"gfx.webrender.all\", false);\n" +
+                    "pref(\"gfx.webrender.software\", true);\n"
+            }
         }
         try {
             if (prefFile.isFile && prefFile.readText() == content) return
@@ -350,9 +369,12 @@ class RuntimeLauncher(private val context: Context) {
         }
 
         if (enableWayland) {
-            val gpuAccelerated = (gpuBackend == ActiveGpuBackend.TURNIP_ZINK && zinkWsiStaged && isGlibc) ||
-                (gpuBackend == ActiveGpuBackend.VIRGL_GLES && virglGuestSock != null)
-            ensureFirefoxGpuPrefs(mode, rootfs, gpuAccelerated)
+            val effectiveGpuBackend = when {
+                gpuBackend == ActiveGpuBackend.TURNIP_ZINK && zinkWsiStaged && isGlibc -> ActiveGpuBackend.TURNIP_ZINK
+                gpuBackend == ActiveGpuBackend.VIRGL_GLES && virglGuestSock != null -> ActiveGpuBackend.VIRGL_GLES
+                else -> ActiveGpuBackend.SOFTWARE
+            }
+            ensureFirefoxGpuPrefs(mode, rootfs, effectiveGpuBackend)
             if (mode == ExecutionMode.ROOTLESS) {
                 // Bind both same-path (`$runDir:$runDir`) for raw-syscall clients (VA-API VPU,
                 // Wayland SHM) and `/run/lar` so shared configs (`/etc/pulse/lar.pa`, `/etc/asound.conf`)
