@@ -118,6 +118,14 @@ class RuntimeLauncher(private val context: Context) {
     val guestWlEglSo: File
         get() = File(nativeLibDir, "liblar_guest_wl_egl.so")
 
+    fun currentGpuBackendOverride(): GpuBackendOverride {
+        val prefs = context.getSharedPreferences(
+            com.lar.runner.WaylandWindowActivity.UI_PREFS,
+            Context.MODE_PRIVATE
+        )
+        return GpuBackendOverride.fromPref(prefs.getString(GpuBackendOverride.PREF_KEY, null))
+    }
+
     val defaultRootfsDir: File
         get() = File(context.filesDir, "rootfs")
 
@@ -526,13 +534,21 @@ class RuntimeLauncher(private val context: Context) {
         val guestRunDir = if (mode == ExecutionMode.ROOTLESS) runDir else "/run/lar"
         val isGlibc = File(rootfs, "etc/debian_version").isFile
         val virglReady = isGlibc && virglServerBin.isFile
-        val gpuBackend = DeviceProfile.resolveActiveGpuBackend(rootfs, enableTurnip, virglReady)
-        val glesBridgeStaged = if (gpuBackend == ActiveGpuBackend.VIRGL_GLES && isGlibc && enableWayland) {
+        val glesReady = isGlibc && glesServerBin.isFile && guestEglSo.isFile
+        val gpuOverride = currentGpuBackendOverride()
+        val gpuBackend = DeviceProfile.resolveActiveGpuBackend(
+            rootfs = rootfs,
+            enableGpu = enableTurnip,
+            virglServerAvailable = virglReady,
+            glesServerAvailable = glesReady,
+            overrideMode = gpuOverride
+        )
+        val glesBridgeStaged = if (gpuBackend == ActiveGpuBackend.VIRGL_GLES && glesReady && enableWayland) {
             ensureGlesBridgeStaged(rootfs)
         } else {
             false
         }
-        val virglGuestSock = if (gpuBackend == ActiveGpuBackend.VIRGL_GLES && enableWayland) {
+        val virglGuestSock = if (gpuBackend == ActiveGpuBackend.VIRGL_GLES && virglReady && enableWayland) {
             // In Rootless Mode, lar_exec_shim.c maps `/run/lar/<name>` to `$LAR_RUN_DIR/<name>`.
             "/run/lar/virgl-vtest"
         } else {
@@ -542,7 +558,7 @@ class RuntimeLauncher(private val context: Context) {
         if (enableWayland) {
             val effectiveGpuBackend = when {
                 gpuBackend == ActiveGpuBackend.TURNIP_ZINK && zinkWsiStaged && isGlibc -> ActiveGpuBackend.TURNIP_ZINK
-                gpuBackend == ActiveGpuBackend.VIRGL_GLES && virglGuestSock != null -> ActiveGpuBackend.VIRGL_GLES
+                gpuBackend == ActiveGpuBackend.VIRGL_GLES && (glesBridgeStaged || virglGuestSock != null) -> ActiveGpuBackend.VIRGL_GLES
                 else -> ActiveGpuBackend.SOFTWARE
             }
             ensureFirefoxGpuPrefs(mode, rootfs, effectiveGpuBackend)
@@ -577,7 +593,14 @@ class RuntimeLauncher(private val context: Context) {
                 args += listOf("--env", "LD_LIBRARY_PATH=/opt/lar-gles")
                 args += listOf("--env", "LAR_GLES_SOCK=/run/lar/lar-gles.sock")
             }
-            for ((k, v) in DeviceProfile.universalGuestEnv(rootfs, enableTurnip, guestCommand, virglGuestSock)) {
+            for ((k, v) in DeviceProfile.universalGuestEnv(
+                rootfs = rootfs,
+                enableGpu = enableTurnip,
+                guestCommand = guestCommand,
+                virglSocketGuestPath = virglGuestSock,
+                glesServerAvailable = glesBridgeStaged,
+                overrideMode = gpuOverride
+            )) {
                 args += listOf("--env", "$k=$v")
             }
         } else {
@@ -645,7 +668,14 @@ class RuntimeLauncher(private val context: Context) {
         if (File(rootfs, "usr/bin/foot").isFile) {
             rootfsMgr.writeFootDefaults(rootfs, isDebian = File(rootfs, "etc/debian_version").isFile)
         }
-        val gpuBackend = DeviceProfile.resolveActiveGpuBackend(rootfs, enableTurnip, virglServerBin.isFile)
+        val isGlibc = File(rootfs, "etc/debian_version").isFile
+        val gpuBackend = DeviceProfile.resolveActiveGpuBackend(
+            rootfs = rootfs,
+            enableGpu = enableTurnip,
+            virglServerAvailable = isGlibc && virglServerBin.isFile,
+            glesServerAvailable = isGlibc && glesServerBin.isFile && guestEglSo.isFile,
+            overrideMode = currentGpuBackendOverride()
+        )
         if (gpuBackend == ActiveGpuBackend.VIRGL_GLES) {
             ensureVirglServerRunning()
             ensureGlesServerRunning()

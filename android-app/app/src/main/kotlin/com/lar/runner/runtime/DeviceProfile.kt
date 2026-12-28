@@ -48,6 +48,24 @@ enum class ActiveGpuBackend(val shortLabel: String) {
     SOFTWARE("CPU")
 }
 
+enum class GpuBackendOverride(val prefValue: String, val label: String) {
+    AUTO("auto", "Auto"),
+    TURNIP_ZINK("turnip", "Turnip"),
+    NATIVE_GLES("gles", "Native GLES"),
+    SOFTWARE("cpu", "CPU");
+
+    companion object {
+        const val PREF_KEY = "gpu_backend_override"
+
+        fun fromPref(value: String?): GpuBackendOverride = when (value?.lowercase()) {
+            "turnip" -> TURNIP_ZINK
+            "gles" -> NATIVE_GLES
+            "cpu" -> SOFTWARE
+            else -> AUTO
+        }
+    }
+}
+
 /**
  * Runtime hardware probe (iDroid-style) that adapts the Linux environment automatically
  * to any ARM64 Android device (Snapdragon Adreno, Exynos Mali/Xclipse, MediaTek Mali,
@@ -140,16 +158,25 @@ data class DeviceProfile(
         fun resolveActiveGpuBackend(
             rootfs: File,
             enableGpu: Boolean,
-            virglServerAvailable: Boolean
+            virglServerAvailable: Boolean,
+            glesServerAvailable: Boolean = false,
+            overrideMode: GpuBackendOverride = GpuBackendOverride.AUTO
         ): ActiveGpuBackend {
-            if (!enableGpu) return ActiveGpuBackend.SOFTWARE
-            if (hasAdrenoKgsl() && findTurnipIcd(rootfs) != null) {
-                return ActiveGpuBackend.TURNIP_ZINK
+            if (!enableGpu || overrideMode == GpuBackendOverride.SOFTWARE) {
+                return ActiveGpuBackend.SOFTWARE
             }
-            if (virglServerAvailable && hasMesaDri(rootfs)) {
-                return ActiveGpuBackend.VIRGL_GLES
+            val turnipReady = hasAdrenoKgsl() && findTurnipIcd(rootfs) != null
+            val glesOrVirglReady = glesServerAvailable || (virglServerAvailable && hasMesaDri(rootfs))
+            return when (overrideMode) {
+                GpuBackendOverride.TURNIP_ZINK -> if (turnipReady) ActiveGpuBackend.TURNIP_ZINK else ActiveGpuBackend.SOFTWARE
+                GpuBackendOverride.NATIVE_GLES -> if (glesOrVirglReady) ActiveGpuBackend.VIRGL_GLES else ActiveGpuBackend.SOFTWARE
+                GpuBackendOverride.SOFTWARE -> ActiveGpuBackend.SOFTWARE
+                GpuBackendOverride.AUTO -> when {
+                    turnipReady -> ActiveGpuBackend.TURNIP_ZINK
+                    glesOrVirglReady -> ActiveGpuBackend.VIRGL_GLES
+                    else -> ActiveGpuBackend.SOFTWARE
+                }
             }
-            return ActiveGpuBackend.SOFTWARE
         }
 
         fun probe(context: Context, rootStatus: RootStatus): DeviceProfile {
@@ -208,7 +235,9 @@ data class DeviceProfile(
             rootfs: File,
             enableGpu: Boolean = true,
             guestCommand: List<String> = emptyList(),
-            virglSocketGuestPath: String? = null
+            virglSocketGuestPath: String? = null,
+            glesServerAvailable: Boolean = false,
+            overrideMode: GpuBackendOverride = GpuBackendOverride.AUTO
         ): List<Pair<String, String>> {
             val env = mutableListOf(
                 "GDK_BACKEND" to "wayland",
@@ -232,7 +261,13 @@ data class DeviceProfile(
                 name.startsWith("firefox") || name.startsWith("librewolf") || name.startsWith("thunderbird")
             }
             val turnipIcd = findTurnipIcd(rootfs)
-            val backend = resolveActiveGpuBackend(rootfs, enableGpu, virglSocketGuestPath != null)
+            val backend = resolveActiveGpuBackend(
+                rootfs = rootfs,
+                enableGpu = enableGpu,
+                virglServerAvailable = virglSocketGuestPath != null,
+                glesServerAvailable = glesServerAvailable,
+                overrideMode = overrideMode
+            )
 
             when (backend) {
                 ActiveGpuBackend.TURNIP_ZINK -> {
@@ -256,19 +291,20 @@ data class DeviceProfile(
                 }
                 ActiveGpuBackend.VIRGL_GLES -> {
                     // Universal hardware GPU bridge:
-                    // - OpenGL/GLES via Mesa virpipe -> Android EGL/GLES 3.2
+                    // - Direct Native GLES 3.2 / EGL 1.5 pass-through over 8 MiB memfd ring + AFBC zero-copy AHB
                     // - Native Vulkan 1.3 via Mesa Venus -> Android libvulkan.so + AHardwareBuffer DMA-BUF
-                    env += "LIBGL_ALWAYS_SOFTWARE" to "1"
-                    env += "GALLIUM_DRIVER" to "virpipe"
-                    env += "VTEST_SOCKET_NAME" to virglSocketGuestPath!!
-                    // Upstream Mesa virgl_vtest_winsys does not lock its Unix socket across threads;
-                    // keep Mesa's background glthread disabled to prevent socket stream desync.
-                    env += "MESA_GLTHREAD" to "false"
-                    val venusIcd = findVenusIcd(rootfs)
-                    if (venusIcd != null) {
-                        env += "VK_DRIVER_FILES" to venusIcd
-                        env += "VK_ICD_FILENAMES" to venusIcd
-                        env += "VN_DEBUG" to "vtest"
+                    // - Fallback OpenGL via Mesa virpipe if native GLES bridge is absent
+                    if (virglSocketGuestPath != null) {
+                        env += "LIBGL_ALWAYS_SOFTWARE" to "1"
+                        env += "GALLIUM_DRIVER" to "virpipe"
+                        env += "VTEST_SOCKET_NAME" to virglSocketGuestPath
+                        env += "MESA_GLTHREAD" to "false"
+                        val venusIcd = findVenusIcd(rootfs)
+                        if (venusIcd != null) {
+                            env += "VK_DRIVER_FILES" to venusIcd
+                            env += "VK_ICD_FILENAMES" to venusIcd
+                            env += "VN_DEBUG" to "vtest"
+                        }
                     }
                     if (isGecko) {
                         env += "MOZ_WEBRENDER" to "1"

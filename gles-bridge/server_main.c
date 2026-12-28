@@ -591,48 +591,65 @@ static bool alloc_surface_ahbs(host_surface_t *s, int width, int height) {
     if (s->ahb[0] && s->width == width && s->height == height) return true;
     free_surface_ahbs(s);
 
-    AHardwareBuffer_Desc desc;
-    memset(&desc, 0, sizeof(desc));
-    desc.width = (uint32_t)width;
-    desc.height = (uint32_t)height;
-    desc.layers = 1;
-    desc.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
-    /* GPU-only AFBC compressed framebuffer + sampled image: fastest possible on Mali-G68! */
-    desc.usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER;
-
+    /* Try GPU-only AFBC/UBWC compressed framebuffer first (fastest on Mali/Adreno/Xclipse),
+     * then fall back to linear CPU-mappable AHB for strict/older Gralloc drivers (e.g. PowerVR). */
+    const uint64_t usage_modes[2] = {
+        AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER,
+        AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER |
+            AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN,
+    };
     const EGLint img_attrs[] = { EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE };
-    for (int i = 0; i < LAR_SURF_SLOTS; i++) {
-        AHardwareBuffer *buf = NULL;
-        if (AHardwareBuffer_allocate(&desc, &buf) != 0 || !buf) {
-            LOGE("AHardwareBuffer_allocate(%dx%d) failed", width, height);
-            free_surface_ahbs(s);
-            return false;
+
+    for (int mode = 0; mode < 2; mode++) {
+        AHardwareBuffer_Desc desc;
+        memset(&desc, 0, sizeof(desc));
+        desc.width = (uint32_t)width;
+        desc.height = (uint32_t)height;
+        desc.layers = 1;
+        desc.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+        desc.usage = usage_modes[mode];
+
+        bool ok = true;
+        for (int i = 0; i < LAR_SURF_SLOTS; i++) {
+            AHardwareBuffer *buf = NULL;
+            if (AHardwareBuffer_allocate(&desc, &buf) != 0 || !buf) {
+                LOGW("AHardwareBuffer_allocate(%dx%d, mode=%d) failed", width, height, mode);
+                ok = false;
+                break;
+            }
+            EGLClientBuffer cb = g_eglGetNativeClientBufferANDROID ? g_eglGetNativeClientBufferANDROID(buf) : NULL;
+            EGLImageKHR img = (cb && g_eglCreateImageKHR)
+                ? g_eglCreateImageKHR(g_dpy, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID, cb, img_attrs)
+                : EGL_NO_IMAGE_KHR;
+            if (img == EGL_NO_IMAGE_KHR) {
+                LOGW("eglCreateImageKHR(EGL_NATIVE_BUFFER_ANDROID %dx%d, mode=%d) failed: 0x%x",
+                     width, height, mode, eglGetError());
+                AHardwareBuffer_release(buf);
+                ok = false;
+                break;
+            }
+            uint64_t tok = ahb_register(buf, (uint32_t)width, (uint32_t)height);
+            if (!tok) {
+                LOGW("ahb_register(%dx%d) failed (lar-ahb.sock unreachable?)", width, height);
+            }
+            s->ahb[i] = buf;
+            s->egl_img[i] = img;
+            s->ahb_token[i] = tok;
         }
-        EGLClientBuffer cb = g_eglGetNativeClientBufferANDROID ? g_eglGetNativeClientBufferANDROID(buf) : NULL;
-        EGLImageKHR img = (cb && g_eglCreateImageKHR)
-            ? g_eglCreateImageKHR(g_dpy, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID, cb, img_attrs)
-            : EGL_NO_IMAGE_KHR;
-        if (img == EGL_NO_IMAGE_KHR) {
-            LOGE("eglCreateImageKHR(EGL_NATIVE_BUFFER_ANDROID %dx%d) failed: 0x%x", width, height, eglGetError());
-            AHardwareBuffer_release(buf);
-            free_surface_ahbs(s);
-            return false;
+        if (ok) {
+            s->width = width;
+            s->height = height;
+            s->slot = 0;
+            s->alloc_gen++;
+            LOGI("Allocated 3x %s AHB swapchain surf=%llu %dx%d tok0=%llu",
+                 mode == 0 ? "AFBC" : "linear",
+                 (unsigned long long)s->id, width, height, (unsigned long long)s->ahb_token[0]);
+            return true;
         }
-        uint64_t tok = ahb_register(buf, (uint32_t)width, (uint32_t)height);
-        if (!tok) {
-            LOGW("ahb_register(%dx%d) failed (lar-ahb.sock unreachable?)", width, height);
-        }
-        s->ahb[i] = buf;
-        s->egl_img[i] = img;
-        s->ahb_token[i] = tok;
+        free_surface_ahbs(s);
     }
-    s->width = width;
-    s->height = height;
-    s->slot = 0;
-    s->alloc_gen++;
-    LOGI("Allocated 3x AFBC AHB swapchain surf=%llu %dx%d tok0=%llu",
-         (unsigned long long)s->id, width, height, (unsigned long long)s->ahb_token[0]);
-    return true;
+    LOGE("All AHardwareBuffer allocation modes failed for %dx%d", width, height);
+    return false;
 }
 
 static void bind_window_surface_to_ctx(host_context_t *ctx, host_surface_t *surf) {
@@ -683,6 +700,13 @@ static void bind_window_surface_to_ctx(host_context_t *ctx, host_surface_t *surf
         glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, ctx->ds_rbo);
     } else {
         glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, 0);
+    }
+    if (need_rebind_imgs) {
+        GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        if (st != GL_FRAMEBUFFER_COMPLETE) {
+            LOGW("Virtual default FBO incomplete on surf=%llu (%dx%d): 0x%x",
+                 (unsigned long long)surf->id, surf->width, surf->height, st);
+        }
     }
 
     if (!ctx->viewport_initialized) {
@@ -809,33 +833,119 @@ static uint32_t gl_bytes_per_pixel_srv(GLenum format, GLenum type) {
     return comp * bpc;
 }
 
-static bool is_extension_blocked(const char *ext) {
-    static const char *const blocked[] = {
-        "GL_OVR_multiview",
-        "GL_OVR_multiview2",
-        "GL_OVR_multiview_multisampled_render_to_texture",
-        "GL_EXT_buffer_storage",
-        "GL_EXT_memory_object",
-        "GL_EXT_memory_object_fd",
-        "GL_EXT_semaphore",
-        "GL_EXT_semaphore_fd",
-        "GL_EXT_multisampled_render_to_texture",
-        "GL_EXT_multisampled_render_to_texture2",
-        "GL_EXT_blend_func_extended",
-        "GL_EXT_external_buffer",
-        "GL_EXT_EGL_image_storage",
-        "GL_EXT_protected_textures",
-        "GL_EXT_YUV_target",
-        "GL_EXT_shader_pixel_local_storage",
-        "GL_ARM_shader_framebuffer_fetch_depth_stencil",
-        "GL_EXT_tessellation_shader",
-        "GL_OES_tessellation_shader",
-        "GL_EXT_geometry_shader",
-        "GL_OES_geometry_shader",
+/*
+ * Strict allowlist of OpenGL ES extensions whose entry points (if any) are 100%
+ * bridged by gles-bridge. Exposing only (host_driver_extensions ∩ allowlist) prevents
+ * regressions on untested GPU drivers (Xclipse/AMD, PowerVR, Tensor, Adreno) that
+ * advertise vendor-specific extensions with unbridged entry points.
+ */
+static bool is_extension_allowed(const char *ext) {
+    static const char *const allowed[] = {
+        /* EGLImage zero-copy & external textures */
+        "GL_OES_EGL_image",
+        "GL_OES_EGL_image_external",
+        "GL_OES_EGL_image_external_essl3",
+        /* Core WebGL / WebRender color, depth, float, sRGB, and texture formats */
+        "GL_EXT_color_buffer_float",
+        "GL_EXT_color_buffer_half_float",
+        "GL_EXT_color_buffer_packed_float",
+        "GL_EXT_float_blend",
+        "GL_EXT_render_snorm",
+        "GL_EXT_sRGB",
+        "GL_EXT_sRGB_write_control",
+        "GL_EXT_texture_sRGB_decode",
+        "GL_EXT_texture_sRGB_R8",
+        "GL_EXT_texture_sRGB_RG8",
+        "GL_EXT_texture_rg",
+        "GL_EXT_texture_norm16",
+        "GL_EXT_texture_storage",
+        "GL_EXT_texture_format_BGRA8888",
+        "GL_EXT_read_format_bgra",
+        "GL_EXT_texture_type_2_10_10_10_REV",
+        "GL_EXT_texture_filter_anisotropic",
+        "GL_EXT_texture_border_clamp",
+        "GL_OES_texture_border_clamp",
+        "GL_EXT_texture_buffer",
+        "GL_OES_texture_buffer",
+        "GL_EXT_texture_cube_map_array",
+        "GL_OES_texture_cube_map_array",
+        "GL_OES_texture_float",
+        "GL_OES_texture_float_linear",
+        "GL_OES_texture_half_float",
+        "GL_OES_texture_half_float_linear",
+        "GL_OES_texture_npot",
+        "GL_OES_texture_3D",
+        "GL_OES_texture_stencil8",
+        "GL_OES_texture_storage_multisample_2d_array",
+        "GL_OES_depth24",
+        "GL_OES_depth32",
+        "GL_OES_depth_texture",
+        "GL_OES_packed_depth_stencil",
+        "GL_OES_rgb8_rgba8",
+        "GL_ARM_rgba8",
+        "GL_OES_required_internalformat",
+        "GL_OES_fbo_render_mipmap",
+        /* Compressed texture formats (no extra entry points) */
+        "GL_OES_compressed_ETC1_RGB8_texture",
+        "GL_KHR_texture_compression_astc_ldr",
+        "GL_KHR_texture_compression_astc_hdr",
+        "GL_KHR_texture_compression_astc_sliced_3d",
+        "GL_EXT_texture_compression_s3tc",
+        "GL_EXT_texture_compression_s3tc_srgb",
+        "GL_EXT_texture_compression_rgtc",
+        "GL_EXT_texture_compression_bptc",
+        /* Vertex / draw / query / buffer / framebuffer / sync extensions bridged 100% */
+        "GL_OES_element_index_uint",
+        "GL_OES_vertex_array_object",
+        "GL_OES_vertex_half_float",
+        "GL_OES_mapbuffer",
+        "GL_EXT_map_buffer_range",
+        "GL_EXT_unpack_subimage",
+        "GL_EXT_discard_framebuffer",
+        "GL_EXT_draw_buffers",
+        "GL_EXT_draw_buffers_indexed",
+        "GL_OES_draw_buffers_indexed",
+        "GL_EXT_instanced_arrays",
+        "GL_EXT_occlusion_query_boolean",
+        "GL_EXT_disjoint_timer_query",
+        "GL_EXT_copy_image",
+        "GL_OES_copy_image",
+        "GL_OES_get_program_binary",
+        "GL_OES_surfaceless_context",
+        "GL_NV_read_buffer",
+        "GL_NV_read_depth",
+        "GL_NV_read_stencil",
+        "GL_NV_read_depth_stencil",
+        "GL_NV_pixel_buffer_object",
+        /* Shaders, blending, robustness, debug (all entry points bridged or no-op) */
+        "GL_OES_standard_derivatives",
+        "GL_EXT_frag_depth",
+        "GL_EXT_shader_texture_lod",
+        "GL_EXT_shadow_samplers",
+        "GL_EXT_blend_minmax",
+        "GL_EXT_shader_io_blocks",
+        "GL_OES_shader_io_blocks",
+        "GL_EXT_gpu_shader5",
+        "GL_OES_gpu_shader5",
+        "GL_OES_sample_shading",
+        "GL_OES_sample_variables",
+        "GL_OES_shader_multisample_interpolation",
+        "GL_OES_shader_image_atomic",
+        "GL_EXT_primitive_bounding_box",
+        "GL_OES_primitive_bounding_box",
+        "GL_KHR_blend_equation_advanced",
+        "GL_KHR_blend_equation_advanced_coherent",
+        "GL_KHR_debug",
+        "GL_EXT_debug_marker",
+        "GL_KHR_robustness",
+        "GL_EXT_robustness",
+        "GL_KHR_no_error",
+        "GL_EXT_clip_cull_distance",
+        "GL_EXT_multisample_compatibility",
         NULL
     };
-    for (int i = 0; blocked[i]; i++) {
-        if (strcmp(ext, blocked[i]) == 0) return true;
+    for (int i = 0; allowed[i]; i++) {
+        if (strcmp(ext, allowed[i]) == 0) return true;
     }
     return false;
 }
@@ -848,7 +958,7 @@ static uint32_t build_filtered_extensions(char *out_buf, size_t cap, const char 
     if (out_buf && cap > 0) out_buf[0] = '\0';
     for (GLint i = 0; i < total; i++) {
         const char *e = (const char *)glGetStringi(GL_EXTENSIONS, (GLuint)i);
-        if (!e || !e[0] || is_extension_blocked(e)) continue;
+        if (!e || !e[0] || !is_extension_allowed(e)) continue;
         if (out_list && kept < max_list) out_list[kept] = e;
         if (out_buf && cap > 0) {
             size_t l = strlen(e);

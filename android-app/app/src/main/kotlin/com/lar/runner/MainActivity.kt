@@ -34,6 +34,7 @@ import com.lar.runner.rootfs.RootfsManager
 import com.lar.runner.runtime.ActiveGpuBackend
 import com.lar.runner.runtime.DeviceProfile
 import com.lar.runner.runtime.ExecutionMode
+import com.lar.runner.runtime.GpuBackendOverride
 import com.lar.runner.runtime.InputMode
 import com.lar.runner.runtime.RootStatus
 import com.lar.runner.runtime.RuntimeLauncher
@@ -88,6 +89,7 @@ class MainActivity : Activity() {
     private var displayScalePct: Int = 100
     private var selectedStorageMode: StorageShareMode = StorageShareMode.READ_ONLY
     private var turnipEnabled: Boolean = true
+    private var gpuBackendOverride: GpuBackendOverride = GpuBackendOverride.AUTO
     private var rootStatus: RootStatus = RootStatus.UNAVAILABLE
     private var deviceProfile: DeviceProfile? = null
     private var storeCategoryFilter: String = "All"
@@ -120,6 +122,7 @@ class MainActivity : Activity() {
         selectedInputMode = InputMode.fromCli(uiPrefs.getString(WaylandWindowActivity.PREF_INPUT_MODE, InputMode.TOUCH.cliValue))
         showFloatingKbButton = uiPrefs.getBoolean(WaylandWindowActivity.PREF_FLOATING_KB_BTN, false)
         displayScalePct = uiPrefs.getInt(WaylandWindowActivity.PREF_DISPLAY_SCALE_PCT, 100).coerceIn(50, 100)
+        gpuBackendOverride = GpuBackendOverride.fromPref(uiPrefs.getString(GpuBackendOverride.PREF_KEY, null))
 
         // Match status and navigation bars to M3 Expressive surface
         window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
@@ -240,6 +243,7 @@ class MainActivity : Activity() {
         selectedInputMode = InputMode.fromCli(uiPrefs.getString(WaylandWindowActivity.PREF_INPUT_MODE, selectedInputMode.cliValue))
         showFloatingKbButton = uiPrefs.getBoolean(WaylandWindowActivity.PREF_FLOATING_KB_BTN, false)
         displayScalePct = uiPrefs.getInt(WaylandWindowActivity.PREF_DISPLAY_SCALE_PCT, 100).coerceIn(50, 100)
+        gpuBackendOverride = GpuBackendOverride.fromPref(uiPrefs.getString(GpuBackendOverride.PREF_KEY, null))
         refreshDeviceProfile()
         rebuildBottomNav()
         renderCurrentTab()
@@ -342,7 +346,13 @@ class MainActivity : Activity() {
         val rootfs = rootfsManager.rootfsDirFor(selectedMode)
         val distro = if (rootfsManager.isInstalled(selectedMode)) AppCatalog.detectDistro(rootfs) else null
         val modeTag = if (selectedMode == ExecutionMode.ROOT) "Root" else "Rootless"
-        val gpuBackend = DeviceProfile.resolveActiveGpuBackend(rootfs, turnipEnabled, launcher.virglServerBin.isFile)
+        val gpuBackend = DeviceProfile.resolveActiveGpuBackend(
+            rootfs = rootfs,
+            enableGpu = turnipEnabled,
+            virglServerAvailable = launcher.virglServerBin.isFile,
+            glesServerAvailable = launcher.glesServerBin.isFile && launcher.guestEglSo.isFile,
+            overrideMode = gpuBackendOverride
+        )
 
         topTitle.text = when (currentTab) {
             NavTab.APPS -> "Linux Apps"
@@ -1066,7 +1076,14 @@ class MainActivity : Activity() {
         val hasTurnip = hasAdreno && DeviceProfile.findTurnipIcd(rootfs) != null
         val hasMesaDri = DeviceProfile.hasMesaDri(rootfs)
         val hasVirgl = launcher.virglServerBin.isFile
-        val gpuBackend = DeviceProfile.resolveActiveGpuBackend(rootfs, turnipEnabled, hasVirgl)
+        val hasNativeGles = launcher.glesServerBin.isFile && launcher.guestEglSo.isFile
+        val gpuBackend = DeviceProfile.resolveActiveGpuBackend(
+            rootfs = rootfs,
+            enableGpu = turnipEnabled,
+            virglServerAvailable = hasVirgl,
+            glesServerAvailable = hasNativeGles,
+            overrideMode = gpuBackendOverride
+        )
         val gpuName = deviceProfile?.gpuRenderer?.ifBlank { deviceProfile?.gpuFamily?.label } ?: "Android GPU"
 
         // Runtime Mode Card
@@ -1126,16 +1143,18 @@ class MainActivity : Activity() {
             val hasVenus = DeviceProfile.findVenusIcd(rootfs) != null
             text = when {
                 gpuBackend == ActiveGpuBackend.TURNIP_ZINK -> "Active · $gpuName (Turnip Vulkan 1.4 + Zink)"
+                gpuBackend == ActiveGpuBackend.VIRGL_GLES && hasNativeGles && hasVenus -> "Active · Native GLES3 + Vulkan Venus ($gpuName)"
+                gpuBackend == ActiveGpuBackend.VIRGL_GLES && hasNativeGles -> "Active · Native GLES3 Zero-Copy ($gpuName)"
                 gpuBackend == ActiveGpuBackend.VIRGL_GLES && hasVenus -> "Active · VirGL + Vulkan Venus ($gpuName)"
                 gpuBackend == ActiveGpuBackend.VIRGL_GLES -> "Active · VirGL Hardware GPU ($gpuName)"
-                !turnipEnabled && (hasTurnip || (hasVirgl && hasMesaDri)) -> "Paused — using CPU software renderer"
+                !turnipEnabled && (hasTurnip || hasNativeGles || (hasVirgl && hasMesaDri)) -> "Paused — using CPU software renderer"
                 hasAdreno -> "Install Turnip Vulkan or Mesa GPU drivers in Store"
                 else -> "Install Mesa GPU drivers to accelerate $gpuName"
             }
             textSize = 12f
             setTextColor(m3.onSurfaceVariant)
         })
-        val canToggleGpu = hasTurnip || (hasVirgl && hasMesaDri)
+        val canToggleGpu = hasTurnip || hasNativeGles || (hasVirgl && hasMesaDri)
         val gpuBtn = if (canToggleGpu) {
             m3.makePillButton(
                 this,
@@ -1158,6 +1177,29 @@ class MainActivity : Activity() {
         gpuRow.addView(gpuTextCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         gpuRow.addView(gpuBtn)
         hwCard.addView(gpuRow)
+
+        // Diagnostic GPU backend selector (isolates regressions across Adreno/Mali/Xclipse/PowerVR)
+        val backendOptions = buildList {
+            add(GpuBackendOverride.AUTO)
+            if (hasTurnip) add(GpuBackendOverride.TURNIP_ZINK)
+            if (hasNativeGles || (hasVirgl && hasMesaDri)) add(GpuBackendOverride.NATIVE_GLES)
+            add(GpuBackendOverride.SOFTWARE)
+        }
+        if (backendOptions.size > 2) {
+            val backendToggle = m3.makeSegmentedToggle(
+                this,
+                backendOptions.map { it.label to (gpuBackendOverride == it) }
+            ) { idx ->
+                gpuBackendOverride = backendOptions[idx]
+                uiPrefs.edit().putString(GpuBackendOverride.PREF_KEY, gpuBackendOverride.prefValue).apply()
+                renderCurrentTab()
+            }
+            backendToggle.layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = m3.dp(10) }
+            hwCard.addView(backendToggle)
+        }
 
         hwCard.addView(m3.makeDivider(this))
 

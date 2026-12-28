@@ -558,22 +558,39 @@ mod tests {
     fn bpf_filter_jumps_land_on_expected_returns() {
         let syscalls = [libc::SYS_openat, libc::SYS_execve];
         let prog = build_filter(&syscalls);
-        let allow_idx = prog.len() - 2;
-        let notif_idx = prog.len() - 1;
+        let tail = prog.len() - 7;
+        let default_allow_idx = tail;
+        let bypass_allow_idx = tail + 5;
+        let notif_idx = tail + 6;
 
-        assert_eq!(prog[allow_idx].k, SECCOMP_RET_ALLOW);
+        assert_eq!(prog[default_allow_idx].k, SECCOMP_RET_ALLOW);
+        assert_eq!(prog[bypass_allow_idx].k, SECCOMP_RET_ALLOW);
         assert_eq!(prog[notif_idx].k, SECCOMP_RET_USER_NOTIF);
 
-        // Instruction 1 is arch JEQ: mismatch (jf) must jump directly to RET ALLOW.
+        // Instruction 1 is arch JEQ: mismatch (jf) must jump directly to default RET ALLOW (T+0).
         let arch_jmp = prog[1];
-        assert_eq!(2 + arch_jmp.jf as usize, allow_idx);
+        assert_eq!(2 + arch_jmp.jf as usize, default_allow_idx);
 
-        // Each syscall JEQ match (jt) must jump directly to RET USER_NOTIF.
-        for i in 0..syscalls.len() {
+        // build_filter puts all syscalls in other_syscalls -> jump directly to RET USER_NOTIF (T+6).
+        for (i, &nr) in syscalls.iter().enumerate() {
             let pc = 3 + i;
             let insn = prog[pc];
-            assert_eq!(insn.k, syscalls[i] as u32);
+            assert_eq!(insn.k, nr as u32);
             assert_eq!(pc + 1 + insn.jt as usize, notif_idx);
         }
+
+        // build_filter_with_fastpath routes dirfd `*at()` syscalls to bypass check (T+1)
+        // and other syscalls directly to RET USER_NOTIF (T+6).
+        let fp = build_filter_with_fastpath(&[libc::SYS_openat], &[libc::SYS_execve]);
+        let fp_tail = fp.len() - 7;
+        let fp_bypass_entry = fp_tail + 1;
+        let fp_notif = fp_tail + 6;
+        assert_eq!(2 + fp[1].jf as usize, fp_tail);
+        assert_eq!(fp[3].k, libc::SYS_openat as u32);
+        assert_eq!(3 + 1 + fp[3].jt as usize, fp_bypass_entry);
+        assert_eq!(fp[4].k, libc::SYS_execve as u32);
+        assert_eq!(4 + 1 + fp[4].jt as usize, fp_notif);
+        assert_eq!((fp_tail + 2) + 1 + fp[fp_tail + 2].jf as usize, fp_notif);
+        assert_eq!((fp_tail + 4) + 1 + fp[fp_tail + 4].jf as usize, fp_notif);
     }
 }
