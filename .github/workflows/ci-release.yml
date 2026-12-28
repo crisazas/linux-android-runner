@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   build-apk:
-    name: Build ARM64 Native Stack & APK
+    name: Build Signed Release ARM64 APK
     runs-on: ubuntu-24.04
 
     env:
@@ -44,7 +44,7 @@ jobs:
             curl
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '21'
@@ -97,24 +97,53 @@ jobs:
             RAW_TAG="dev-${SHORT_SHA}"
             VER_NAME="0.1.0-dev.${SHORT_SHA}"
           fi
-          VER_CODE="${GITHUB_RUN_NUMBER:-1}"
+          VER_CODE="$((100 + ${GITHUB_RUN_NUMBER:-1}))"
           echo "tag=${RAW_TAG}" >> "${GITHUB_OUTPUT}"
           echo "version_name=${VER_NAME}" >> "${GITHUB_OUTPUT}"
           echo "version_code=${VER_CODE}" >> "${GITHUB_OUTPUT}"
           echo "apk_name=linux-android-runner-${RAW_TAG}-arm64.apk" >> "${GITHUB_OUTPUT}"
           echo "Version: ${VER_NAME} (code=${VER_CODE})"
 
-      - name: Build native ARM64 stack & APK
+      - name: Decode release signing keystore (if configured)
+        id: signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [[ -n "${KEYSTORE_BASE64}" ]]; then
+            printf '%s' "${KEYSTORE_BASE64}" | base64 -d > "${RUNNER_TEMP}/release.jks"
+            chmod 600 "${RUNNER_TEMP}/release.jks"
+            echo "has_keystore=true" >> "${GITHUB_OUTPUT}"
+            echo "keystore_path=${RUNNER_TEMP}/release.jks" >> "${GITHUB_OUTPUT}"
+          else
+            echo "has_keystore=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Build native ARM64 stack & signed Release APK
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.ANDROID_NDK_VERSION }}
           LAR_VERSION_NAME: ${{ steps.version.outputs.version_name }}
           LAR_VERSION_CODE: ${{ steps.version.outputs.version_code }}
           LAR_COMPILE_SDK: ${{ env.ANDROID_COMPILE_SDK }}
+          LAR_KEYSTORE_PATH: ${{ steps.signing.outputs.keystore_path }}
+          LAR_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          LAR_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          LAR_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          ./scripts/build-android.sh
+          if [[ "${{ steps.signing.outputs.has_keystore }}" == "true" ]]; then
+            export BUILD_TYPE=release
+            ./scripts/build-android.sh
+            SRC_APK="android-app/app/build/outputs/apk/release/app-release.apk"
+          else
+            echo "::warning::Release keystore secrets unavailable (e.g. fork PR); falling back to debug APK."
+            export BUILD_TYPE=debug
+            ./scripts/build-android.sh
+            SRC_APK="android-app/app/build/outputs/apk/debug/app-debug.apk"
+          fi
+
           mkdir -p dist
-          cp android-app/app/build/outputs/apk/debug/app-debug.apk "dist/${{ steps.version.outputs.apk_name }}"
+          cp "${SRC_APK}" "dist/${{ steps.version.outputs.apk_name }}"
           (cd dist && sha256sum "${{ steps.version.outputs.apk_name }}" > "${{ steps.version.outputs.apk_name }}.sha256")
+          "${ANDROID_HOME}/build-tools/${ANDROID_BUILD_TOOLS}/apksigner" verify --print-certs "dist/${{ steps.version.outputs.apk_name }}"
           ls -lh dist/
 
       - name: Upload APK build artifact
@@ -129,6 +158,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          if [[ "${{ steps.signing.outputs.has_keystore }}" != "true" ]]; then
+            echo "ERROR: Refusing to publish a tagged release without a signed release keystore!" >&2
+            exit 1
+          fi
+
           TAG="${GITHUB_REF_NAME}"
           APK="dist/${{ steps.version.outputs.apk_name }}"
           SHA="dist/${{ steps.version.outputs.apk_name }}.sha256"
@@ -142,15 +176,16 @@ jobs:
 
           Universal ARM64 Linux desktop & CLI runtime for Android — zero root required (\`seccomp_unotify\` + zero-trap VFS fast-path), plus parallel Root Mode.
 
-          ### Highlights
-          - **Universal Hardware GPU Acceleration:**
-            - **Adreno (KGSL):** Mesa Turnip Vulkan 1.4 + Zink.
-            - **Mali / Exynos / MediaTek / Tensor / PowerVR:** Direct Native GLES 3.2 / EGL 1.5 pass-through bridge (8 MiB \`memfd\` ring + AFBC/linear zero-copy \`AHardwareBuffer\`) + Vulkan 1.3 via Mesa Venus.
-          - **Native Wayland Multi-Window Compositor:** Up to 144 Hz Choreographer VSync, touch & trackpad modes, hardware VPU decode (VA-API → Android \`AMediaCodec\`), and AAudio / PulseAudio sound.
-          - **Debian Testing APT Store:** Expanded curated catalog + live search across 60,000+ Debian APT packages with 1-tap install/remove and package details.
+          ### What's New
+          - **Signed Release Build (R8 optimized, \`debuggable=false\`):** Signed with a persistent release key so all future updates install cleanly in-place without losing your Debian rootfs.
+          - **In-App Self-Updater (\`System → App Updates\`):** Automatically checks GitHub Releases (with optional Pre-Releases channel), verifies SHA-256 checksums, and installs updates directly inside Android.
+          - **Root-Cause GPU Rendering Fix (Firefox / WebRender on Mali & Universal GPUs):** Fixed multi-PBO mapping collisions (\`glMapBufferRange\` / \`glUnmapBuffer\` / \`glFlushMappedBufferRange\` now track by \`buffer_id\` instead of target alone) plus \`glDeleteBuffers\` / \`glDeleteFramebuffers\` shadow-state desyncs — eliminating missing/corrupted font glyphs and driver crashes.
+          - **Live Debian Testing APT Store:** Expanded curated catalog + live search across 60,000+ Debian APT packages with 1-tap install/remove and package details.
           - **Optional Android Launcher Integration:** Expose installed Linux apps in Android's App Drawer (\`System → Show Linux Apps in Android Launcher\`) or pin any Linux app to the Home Screen with its real \`.desktop\` icon.
 
           ### Installation
+          > **Upgrading from \`v0.1.0-alpha.1\` (debug-signed)?** Uninstall \`alpha.1\` once before installing this release-signed build. From \`v0.1.0-alpha.2\` onward, every update installs in-place directly from **System → App Updates**.
+
           Because Rootless Mode uses \`targetSdk=28\` (\`untrusted_app_27\`, same mechanism as Termux) to execute Linux binaries without root, install on Android 14+ via:
           \`\`\`bash
           adb install --bypass-low-target-sdk-block ${APK##*/}
@@ -165,6 +200,7 @@ jobs:
 
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" "${APK}" "${SHA}" --clobber
+            gh release edit "${TAG}" --notes-file dist/release-notes.md
           else
             gh release create "${TAG}" "${APK}" "${SHA}" \
               --title "linux-android-runner ${TAG}" \

@@ -129,19 +129,85 @@ static uint8_t *pack_client_pixels_3d(
 
 /* ---------- Buffer / VAO / PixelStore shadow state ---------- */
 
+static uint32_t get_bound_buffer_for_target(const lar_ctx_shadow_t *st, GLenum target) {
+    if (!st) return 0;
+    switch (target) {
+    case GL_ARRAY_BUFFER:              return st->bound_array_buf;
+    case GL_ELEMENT_ARRAY_BUFFER: {
+        const lar_vao_state_t *v = lar_ctx_get_vao((lar_ctx_shadow_t *)st, st->bound_vao, false);
+        return v ? v->elem_buf : 0;
+    }
+    case GL_PIXEL_UNPACK_BUFFER:       return st->bound_unpack_buf;
+    case GL_PIXEL_PACK_BUFFER:         return st->bound_pack_buf;
+    case GL_COPY_READ_BUFFER:          return st->bound_copy_read_buf;
+    case GL_COPY_WRITE_BUFFER:         return st->bound_copy_write_buf;
+    case GL_UNIFORM_BUFFER:            return st->bound_uniform_buf;
+    case GL_TRANSFORM_FEEDBACK_BUFFER: return st->bound_tf_buf;
+    case GL_SHADER_STORAGE_BUFFER:     return st->bound_ssbo_buf;
+    case GL_TEXTURE_BUFFER:            return st->bound_tex_buf;
+    default:                           return 0;
+    }
+}
+
 __attribute__((visibility("default")))
 void glBindBuffer(GLenum target, GLuint buffer) {
     lar_ctx_shadow_t *st = lar_ring_get_current_shadow();
     if (st) {
-        if (target == GL_ARRAY_BUFFER) st->bound_array_buf = buffer;
-        else if (target == GL_ELEMENT_ARRAY_BUFFER) {
+        switch (target) {
+        case GL_ARRAY_BUFFER:              st->bound_array_buf = buffer; break;
+        case GL_ELEMENT_ARRAY_BUFFER: {
             lar_vao_state_t *v = lar_ctx_get_vao(st, st->bound_vao, true);
             if (v) v->elem_buf = buffer;
-        } else if (target == GL_PIXEL_UNPACK_BUFFER) st->bound_unpack_buf = buffer;
-        else if (target == GL_PIXEL_PACK_BUFFER) st->bound_pack_buf = buffer;
+            break;
+        }
+        case GL_PIXEL_UNPACK_BUFFER:       st->bound_unpack_buf = buffer; break;
+        case GL_PIXEL_PACK_BUFFER:         st->bound_pack_buf = buffer; break;
+        case GL_COPY_READ_BUFFER:          st->bound_copy_read_buf = buffer; break;
+        case GL_COPY_WRITE_BUFFER:         st->bound_copy_write_buf = buffer; break;
+        case GL_UNIFORM_BUFFER:            st->bound_uniform_buf = buffer; break;
+        case GL_TRANSFORM_FEEDBACK_BUFFER: st->bound_tf_buf = buffer; break;
+        case GL_SHADER_STORAGE_BUFFER:     st->bound_ssbo_buf = buffer; break;
+        case GL_TEXTURE_BUFFER:            st->bound_tex_buf = buffer; break;
+        default: break;
+        }
     }
     struct __attribute__((packed)) { uint32_t target; uint32_t buffer; } a = { target, buffer };
     lar_ring_send_async(LAR_OP_GL_BIND_BUFFER, &a, sizeof(a));
+}
+
+__attribute__((visibility("default")))
+void glDeleteBuffers(GLsizei n, const GLuint *buffers) {
+    if (n <= 0 || !buffers) return;
+    lar_ctx_shadow_t *st = lar_ring_get_current_shadow();
+    if (st) {
+        for (GLsizei i = 0; i < n; i++) {
+            uint32_t id = buffers[i];
+            if (id == 0) continue;
+            if (st->bound_array_buf == id)      st->bound_array_buf = 0;
+            if (st->bound_unpack_buf == id)     st->bound_unpack_buf = 0;
+            if (st->bound_pack_buf == id)       st->bound_pack_buf = 0;
+            if (st->bound_copy_read_buf == id)  st->bound_copy_read_buf = 0;
+            if (st->bound_copy_write_buf == id) st->bound_copy_write_buf = 0;
+            if (st->bound_uniform_buf == id)    st->bound_uniform_buf = 0;
+            if (st->bound_tf_buf == id)         st->bound_tf_buf = 0;
+            if (st->bound_ssbo_buf == id)       st->bound_ssbo_buf = 0;
+            if (st->bound_tex_buf == id)        st->bound_tex_buf = 0;
+            if (st->default_vao.elem_buf == id) st->default_vao.elem_buf = 0;
+            for (uint32_t v = 0; v < st->vao_count; v++) {
+                if (st->vaos[v].elem_buf == id) st->vaos[v].elem_buf = 0;
+            }
+            for (int m = 0; m < LAR_MAX_MAPPED; m++) {
+                if (st->mapped[m].in_use && st->mapped[m].buffer_id == id) {
+                    free(st->mapped[m].data);
+                    st->mapped[m].in_use = false;
+                    st->mapped[m].data = NULL;
+                    st->mapped[m].buffer_id = 0;
+                }
+            }
+        }
+    }
+    int32_t cnt = n;
+    lar_ring_send_async2(LAR_OP_GL_DELETE_BUFFERS, &cnt, sizeof(cnt), buffers, (uint32_t)n * 4u);
 }
 
 __attribute__((visibility("default")))
@@ -462,6 +528,18 @@ void *glMapBufferRange(GLenum target, GLintptr offset, GLsizeiptr length, GLbitf
     if (length <= 0) return NULL;
     lar_ctx_shadow_t *st = lar_ring_get_current_shadow();
     if (!st) return NULL;
+    uint32_t buf_id = get_bound_buffer_for_target(st, target);
+    /* Prevent duplicate active mappings of the same buffer object */
+    for (int i = 0; i < LAR_MAX_MAPPED; i++) {
+        if (st->mapped[i].in_use &&
+            ((buf_id != 0 && st->mapped[i].buffer_id == buf_id) ||
+             (buf_id == 0 && st->mapped[i].target == target))) {
+            free(st->mapped[i].data);
+            st->mapped[i].in_use = false;
+            st->mapped[i].data = NULL;
+            st->mapped[i].buffer_id = 0;
+        }
+    }
     int slot = -1;
     for (int i = 0; i < LAR_MAX_MAPPED; i++) {
         if (!st->mapped[i].in_use) { slot = i; break; }
@@ -488,22 +566,33 @@ void *glMapBufferRange(GLenum target, GLintptr offset, GLsizeiptr length, GLbitf
         }
     }
     st->mapped[slot] = (lar_mapped_buf_t){
-        .in_use = true, .target = target, .offset = (int64_t)offset,
+        .in_use = true, .buffer_id = buf_id, .target = target, .offset = (int64_t)offset,
         .length = (int64_t)length, .access = access, .data = buf
     };
     return buf;
+}
+
+static int find_mapped_slot(const lar_ctx_shadow_t *st, GLenum target) {
+    uint32_t buf_id = get_bound_buffer_for_target(st, target);
+    if (buf_id != 0) {
+        for (int i = 0; i < LAR_MAX_MAPPED; i++) {
+            if (st->mapped[i].in_use && st->mapped[i].buffer_id == buf_id) return i;
+        }
+    }
+    for (int i = 0; i < LAR_MAX_MAPPED; i++) {
+        if (st->mapped[i].in_use && st->mapped[i].target == target) return i;
+    }
+    return -1;
 }
 
 __attribute__((visibility("default")))
 void glFlushMappedBufferRange(GLenum target, GLintptr offset, GLsizeiptr length) {
     lar_ctx_shadow_t *st = lar_ring_get_current_shadow();
     if (!st || length <= 0) return;
-    for (int i = 0; i < LAR_MAX_MAPPED; i++) {
-        if (st->mapped[i].in_use && st->mapped[i].target == target) {
-            glBufferSubData(target, (GLintptr)(st->mapped[i].offset + offset), length,
-                            (const uint8_t *)st->mapped[i].data + offset);
-            return;
-        }
+    int i = find_mapped_slot(st, target);
+    if (i >= 0) {
+        glBufferSubData(target, (GLintptr)(st->mapped[i].offset + offset), length,
+                        (const uint8_t *)st->mapped[i].data + offset);
     }
 }
 
@@ -511,18 +600,18 @@ __attribute__((visibility("default")))
 GLboolean glUnmapBuffer(GLenum target) {
     lar_ctx_shadow_t *st = lar_ring_get_current_shadow();
     if (!st) return GL_FALSE;
-    for (int i = 0; i < LAR_MAX_MAPPED; i++) {
-        if (st->mapped[i].in_use && st->mapped[i].target == target) {
-            if ((st->mapped[i].access & GL_MAP_WRITE_BIT) &&
-                !(st->mapped[i].access & GL_MAP_FLUSH_EXPLICIT_BIT)) {
-                glBufferSubData(target, (GLintptr)st->mapped[i].offset,
-                                (GLsizeiptr)st->mapped[i].length, st->mapped[i].data);
-            }
-            free(st->mapped[i].data);
-            st->mapped[i].in_use = false;
-            st->mapped[i].data = NULL;
-            return GL_TRUE;
+    int i = find_mapped_slot(st, target);
+    if (i >= 0) {
+        if ((st->mapped[i].access & GL_MAP_WRITE_BIT) &&
+            !(st->mapped[i].access & GL_MAP_FLUSH_EXPLICIT_BIT)) {
+            glBufferSubData(target, (GLintptr)st->mapped[i].offset,
+                            (GLsizeiptr)st->mapped[i].length, st->mapped[i].data);
         }
+        free(st->mapped[i].data);
+        st->mapped[i].in_use = false;
+        st->mapped[i].data = NULL;
+        st->mapped[i].buffer_id = 0;
+        return GL_TRUE;
     }
     return GL_FALSE;
 }
@@ -1063,6 +1152,13 @@ void glBindFramebuffer(GLenum target, GLuint framebuffer) {
 }
 
 __attribute__((visibility("default")))
+void glDeleteFramebuffers(GLsizei n, const GLuint *framebuffers) {
+    if (n <= 0 || !framebuffers) return;
+    int32_t cnt = n;
+    lar_ring_send_async2(LAR_OP_GL_DELETE_FRAMEBUFFERS, &cnt, sizeof(cnt), framebuffers, (uint32_t)n * 4u);
+}
+
+__attribute__((visibility("default")))
 void glDrawBuffers(GLsizei n, const GLenum *bufs) {
     if (n <= 0 || !bufs) return;
     int32_t cnt = n;
@@ -1443,11 +1539,10 @@ void glGetBufferPointerv(GLenum target, GLenum pname, void **params) {
     if (!params) return;
     lar_ctx_shadow_t *st = lar_ring_get_current_shadow();
     if (st) {
-        for (int i = 0; i < LAR_MAX_MAPPED; i++) {
-            if (st->mapped[i].in_use && st->mapped[i].target == target) {
-                *params = st->mapped[i].data;
-                return;
-            }
+        int i = find_mapped_slot(st, target);
+        if (i >= 0) {
+            *params = st->mapped[i].data;
+            return;
         }
     }
     *params = NULL;
@@ -1496,6 +1591,7 @@ void glDepthRange(double n, double f) { glDepthRangef((GLfloat)n, (GLfloat)f); }
 
 static const lar_proc_entry_t g_lar_custom_procs[] = {
     { "glBindBuffer", (void *)glBindBuffer },
+    { "glDeleteBuffers", (void *)glDeleteBuffers },
     { "glBindVertexArray", (void *)glBindVertexArray },
     { "glBindVertexArrayOES", (void *)glBindVertexArray },
     { "glGenVertexArrays", (void *)glGenVertexArrays },
@@ -1567,6 +1663,7 @@ static const lar_proc_entry_t g_lar_custom_procs[] = {
     { "glGetShaderPrecisionFormat", (void *)glGetShaderPrecisionFormat },
     { "glGetAttachedShaders", (void *)glGetAttachedShaders },
     { "glBindFramebuffer", (void *)glBindFramebuffer },
+    { "glDeleteFramebuffers", (void *)glDeleteFramebuffers },
     { "glDrawBuffers", (void *)glDrawBuffers },
     { "glDrawBuffersEXT", (void *)glDrawBuffers },
     { "glReadBuffer", (void *)glReadBuffer },

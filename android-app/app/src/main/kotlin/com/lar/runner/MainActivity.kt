@@ -48,6 +48,9 @@ import com.lar.runner.runtime.StorageShareMode
 import com.lar.runner.service.ActiveSessionInfo
 import com.lar.runner.service.LinuxSessionService
 import com.lar.runner.ui.M3ExpressiveTheme
+import com.lar.runner.updater.AppReleaseInfo
+import com.lar.runner.updater.AppUpdateManager
+import com.lar.runner.updater.UpdateCheckResult
 import com.lar.runner.wayland.WaylandBridge
 import java.io.BufferedReader
 import java.io.File
@@ -110,6 +113,11 @@ class MainActivity : Activity() {
     private var pendingAptSearch: Runnable? = null
     private var lastCustomCommand: String = "/usr/bin/foot /bin/bash"
     private var lastInstallError: String? = null
+    private var updateCheckResult: UpdateCheckResult? = null
+    private var checkingUpdates: Boolean = false
+    private var downloadingUpdate: Boolean = false
+    private var includePrereleases: Boolean = true
+    private var pendingUpdateApk: File? = null
     private val logLines = ArrayList<String>()
 
     @Volatile
@@ -140,6 +148,7 @@ class MainActivity : Activity() {
         selectedStorageMode = StorageShareMode.fromCli(uiPrefs.getString(LauncherShortcutManager.PREF_STORAGE_MODE, StorageShareMode.READ_ONLY.cliValue))
         turnipEnabled = uiPrefs.getBoolean(LauncherShortcutManager.PREF_TURNIP_ENABLED, true)
         showInAndroidLauncher = LauncherShortcutManager.isDrawerIntegrationEnabled(this)
+        includePrereleases = AppUpdateManager.isIncludePrereleases(this)
 
         // Match status and navigation bars to M3 Expressive surface
         window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
@@ -254,6 +263,7 @@ class MainActivity : Activity() {
         LinuxSessionService.addSessionListener(sessionListener)
         rebuildBottomNav()
         refreshDeviceProfile()
+        checkAppUpdatesInBackground(silent = true)
         renderCurrentTab()
         handleIntentExtras(intent)
     }
@@ -266,6 +276,13 @@ class MainActivity : Activity() {
         displayScalePct = uiPrefs.getInt(WaylandWindowActivity.PREF_DISPLAY_SCALE_PCT, 100).coerceIn(50, 100)
         gpuBackendOverride = GpuBackendOverride.fromPref(uiPrefs.getString(GpuBackendOverride.PREF_KEY, null))
         showInAndroidLauncher = LauncherShortcutManager.isDrawerIntegrationEnabled(this)
+        includePrereleases = AppUpdateManager.isIncludePrereleases(this)
+        pendingUpdateApk?.let { apk ->
+            if (apk.isFile && AppUpdateManager.canRequestPackageInstalls(this)) {
+                pendingUpdateApk = null
+                AppUpdateManager.launchApkInstaller(this, apk)
+            }
+        }
         syncAndroidLauncherInBackground()
         refreshDeviceProfile()
         rebuildBottomNav()
@@ -460,6 +477,51 @@ class MainActivity : Activity() {
                 bottomMargin = m3.dp(14)
             }
         )
+
+        // Update available banner (if a newer GitHub Release / Pre-release exists)
+        val availRel = updateCheckResult?.takeIf { it.isUpdateAvailable }?.latestRelease
+        if (availRel != null) {
+            val updBanner = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = m3.rippleShape(m3.primaryContainer, 20f)
+                setPadding(m3.dp(18), m3.dp(12), m3.dp(12), m3.dp(12))
+                setOnClickListener { showUpdateReleaseDialog(availRel) }
+            }
+            val updCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            updCol.addView(TextView(this).apply {
+                text = "Update available: ${availRel.tagName}"
+                textSize = 13.5f
+                setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
+                setTextColor(m3.onPrimaryContainer)
+            })
+            updCol.addView(TextView(this).apply {
+                text = "Tap to view changelog and install directly in-app"
+                textSize = 11.5f
+                setTextColor(m3.onPrimaryContainer)
+            })
+            val updBtn = m3.makePillButton(
+                this,
+                if (downloadingUpdate) "…" else "Update",
+                m3.primary,
+                m3.onPrimary,
+                padH = 14,
+                padV = 8,
+                textSp = 12f
+            ) {
+                if (!downloadingUpdate) showUpdateReleaseDialog(availRel)
+            }
+            updBanner.addView(updCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = m3.dp(10)
+            })
+            updBanner.addView(updBtn)
+            pageContent.addView(
+                updBanner,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = m3.dp(12)
+                }
+            )
+        }
 
         // Active sessions quick pill if anything is running in background
         val running = LinuxSessionService.getActiveSessions()
@@ -1766,6 +1828,89 @@ class MainActivity : Activity() {
         distroCard.addView(distroBtns)
         pageContent.addView(distroCard)
 
+        // App Updates Card (GitHub Releases self-updater)
+        pageContent.addView(m3.makeSectionTitle(this, "APP UPDATES"))
+        val updCard = m3.makeCard(this, m3.surfaceContainer, radiusDp = 24f, padH = 18, padV = 16)
+        val curVer = AppUpdateManager.currentVersionName(this)
+        val res = updateCheckResult
+        val updTopRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val updInfoCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        updInfoCol.addView(TextView(this).apply {
+            text = "Linux Runner v$curVer"
+            textSize = 14.5f
+            setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
+            setTextColor(m3.onSurface)
+        })
+        updInfoCol.addView(TextView(this).apply {
+            text = when {
+                downloadingUpdate -> "Downloading update APK and verifying SHA-256…"
+                checkingUpdates -> "Checking GitHub Releases…"
+                res?.error != null -> "Check failed: ${res.error}"
+                res?.isUpdateAvailable == true && res.latestRelease != null ->
+                    "New version ready: ${res.latestRelease.tagName}"
+                res != null -> "Up to date (${res.latestRelease?.tagName ?: "v$curVer"})"
+                else -> "Checks GitHub Releases (crisazas/linux-android-runner)"
+            }
+            textSize = 12f
+            setTextColor(if (res?.isUpdateAvailable == true) m3.primary else m3.onSurfaceVariant)
+        })
+        val updActionBtn = when {
+            downloadingUpdate || checkingUpdates -> m3.makePillButton(
+                this, "…", m3.surfaceContainerHighest, m3.primary, padH = 16, padV = 9, textSp = 12f
+            ) {}
+            res?.isUpdateAvailable == true && res.latestRelease != null -> m3.makePillButton(
+                this, "Update ${res.latestRelease.tagName}", m3.primary, m3.onPrimary, padH = 16, padV = 9, textSp = 12f
+            ) { showUpdateReleaseDialog(res.latestRelease) }
+            else -> m3.makePillButton(
+                this, "Check Now", m3.primaryContainer, m3.onPrimaryContainer, padH = 16, padV = 9, textSp = 12f
+            ) { checkAppUpdatesInBackground(silent = false) }
+        }
+        updTopRow.addView(updInfoCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+            rightMargin = m3.dp(10)
+        })
+        updTopRow.addView(updActionBtn)
+        updCard.addView(updTopRow)
+
+        updCard.addView(m3.makeDivider(this))
+
+        val preRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val preCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        preCol.addView(TextView(this).apply {
+            text = "Include Pre-Releases (alpha / beta)"
+            textSize = 13.5f
+            setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
+            setTextColor(m3.onSurface)
+        })
+        preCol.addView(TextView(this).apply {
+            text = "Receive incremental pre-1.0 builds directly from CI"
+            textSize = 11.5f
+            setTextColor(m3.onSurfaceVariant)
+        })
+        val preToggle = m3.makePillButton(
+            this,
+            if (includePrereleases) "On" else "Off",
+            if (includePrereleases) m3.tertiaryContainer else m3.surfaceContainerHigh,
+            if (includePrereleases) m3.onTertiaryContainer else m3.onSurfaceVariant,
+            padH = 16,
+            padV = 8,
+            textSp = 12f
+        ) {
+            includePrereleases = !includePrereleases
+            AppUpdateManager.setIncludePrereleases(this, includePrereleases)
+            checkAppUpdatesInBackground(silent = false)
+            renderCurrentTab()
+        }
+        preRow.addView(preCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        preRow.addView(preToggle)
+        updCard.addView(preRow)
+        pageContent.addView(updCard)
+
         // Diagnostics & Activity Log Card
         pageContent.addView(m3.makeSectionTitle(this, "DIAGNOSTICS LOG"))
         val logCard = m3.makeCard(this, m3.surfaceContainerLow, radiusDp = 22f, padH = 16, padV = 14)
@@ -2200,6 +2345,89 @@ class MainActivity : Activity() {
                 }
             }
             .show()
+    }
+
+    private fun checkAppUpdatesInBackground(silent: Boolean) {
+        if (checkingUpdates || downloadingUpdate) return
+        checkingUpdates = true
+        if (!silent && currentTab == NavTab.SYSTEM) renderCurrentTab()
+        Thread {
+            val result = AppUpdateManager.checkForUpdates(this)
+            runOnUiThread {
+                checkingUpdates = false
+                updateCheckResult = result
+                if (currentTab == NavTab.SYSTEM || (result.isUpdateAvailable && currentTab == NavTab.APPS)) {
+                    renderCurrentTab()
+                }
+                if (!silent) {
+                    val msg = when {
+                        result.error != null -> "Update check failed: ${result.error}"
+                        result.isUpdateAvailable && result.latestRelease != null ->
+                            "Update available: ${result.latestRelease.tagName}"
+                        else -> "Linux Runner v${result.currentVersion} is up to date"
+                    }
+                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                }
+            }
+        }.start()
+    }
+
+    private fun showUpdateReleaseDialog(release: AppReleaseInfo) {
+        val sizeMb = if (release.apkSizeBytes > 0L) {
+            String.format("%.1f MB", release.apkSizeBytes / (1024.0 * 1024.0))
+        } else {
+            "APK"
+        }
+        val notesPreview = release.notes.ifBlank { "New build available on GitHub Releases." }.take(700)
+        AlertDialog.Builder(this)
+            .setTitle("Update to ${release.tagName} ($sizeMb)")
+            .setMessage(notesPreview)
+            .setPositiveButton("Download & Install") { _, _ -> startInAppUpdateDownload(release) }
+            .setNegativeButton("Later", null)
+            .show()
+    }
+
+    private fun startInAppUpdateDownload(release: AppReleaseInfo) {
+        if (downloadingUpdate) return
+        downloadingUpdate = true
+        showBusy("Downloading ${release.tagName}…", 0)
+        if (currentTab == NavTab.SYSTEM || currentTab == NavTab.APPS) renderCurrentTab()
+        appendLog("=== Downloading app update ${release.tagName} (${release.apkName}) ===")
+
+        Thread {
+            try {
+                val apkFile = AppUpdateManager.downloadApk(this, release) { pct ->
+                    showBusy("Downloading ${release.tagName}…", pct)
+                }
+                runOnUiThread {
+                    downloadingUpdate = false
+                    hideBusy()
+                    if (currentTab == NavTab.SYSTEM || currentTab == NavTab.APPS) renderCurrentTab()
+                    if (AppUpdateManager.canRequestPackageInstalls(this)) {
+                        AppUpdateManager.launchApkInstaller(this, apkFile)
+                    } else {
+                        pendingUpdateApk = apkFile
+                        AlertDialog.Builder(this)
+                            .setTitle("Allow App Updates")
+                            .setMessage("Grant 'Install unknown apps' permission for Linux Runner so Android can install ${release.tagName}.")
+                            .setPositiveButton("Open Settings") { _, _ ->
+                                AppUpdateManager.openUnknownSourcesSettings(this)
+                            }
+                            .setNegativeButton("Cancel") { _, _ -> pendingUpdateApk = null }
+                            .show()
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.e(TAG, "App update download failed", t)
+                appendLog("Update failed: ${t.message}")
+                runOnUiThread {
+                    downloadingUpdate = false
+                    hideBusy()
+                    if (currentTab == NavTab.SYSTEM || currentTab == NavTab.APPS) renderCurrentTab()
+                    Toast.makeText(this, "Update download failed: ${t.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }.start()
     }
 
     private fun appendLog(msg: String) {

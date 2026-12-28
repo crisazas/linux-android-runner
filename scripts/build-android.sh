@@ -56,17 +56,27 @@ cp "${REPO_ROOT}/wayland-bridge/target/aarch64-linux-android/release/libwayland_
 echo "[build-android] Staged jniLibs/arm64-v8a:"
 ls -lh "${JNI_DIR}"
 
-echo "[build-android] 6/6 Assembling Android debug APK..."
+BUILD_TYPE="${BUILD_TYPE:-debug}"
+if [[ "${BUILD_TYPE}" == "release" ]]; then
+  GRADLE_TASK="assembleRelease"
+  APK="${REPO_ROOT}/android-app/app/build/outputs/apk/release/app-release.apk"
+  echo "[build-android] 6/6 Assembling signed Android release APK..."
+else
+  GRADLE_TASK="assembleDebug"
+  APK="${REPO_ROOT}/android-app/app/build/outputs/apk/debug/app-debug.apk"
+  echo "[build-android] 6/6 Assembling Android debug APK..."
+fi
+
 GRADLE_BIN="$(find "${HOME}/.gradle/wrapper/dists/gradle-9.8.0-bin" "${HOME}/.gradle/wrapper/dists/gradle-9.7.1-bin" -path '*/bin/gradle' -type f 2>/dev/null | head -n 1 || true)"
 if [[ -z "${GRADLE_BIN}" ]]; then
   GRADLE_BIN="$(command -v gradle || true)"
 fi
 if [[ -z "${GRADLE_BIN}" ]]; then
-  echo "ERROR: Could not find gradle binary (expected cached gradle-8.14.5-bin or gradle on PATH)" >&2
+  echo "ERROR: Could not find gradle binary (expected cached gradle-9.8.0-bin or gradle on PATH)" >&2
   exit 1
 fi
 
-GRADLE_ARGS=(assembleDebug --no-daemon)
+GRADLE_ARGS=("${GRADLE_TASK}" --no-daemon)
 if [[ -n "${LAR_VERSION_NAME:-}" ]]; then
   GRADLE_ARGS+=("-PlarVersionName=${LAR_VERSION_NAME}")
 fi
@@ -79,5 +89,7 @@ fi
 
 (cd "${REPO_ROOT}/android-app" && "${GRADLE_BIN}" "${GRADLE_ARGS[@]}")
 
-APK="${REPO_ROOT}/android-app/app/build/outputs/apk/debug/app-debug.apk"
+if [[ ! -f "${APK}" && -f "${REPO_ROOT}/android-app/app/build/outputs/apk/release/app-release-unsigned.apk" ]]; then
+  APK="${REPO_ROOT}/android-app/app/build/outputs/apk/release/app-release-unsigned.apk"
+fi
 echo "[build-android] Built APK: ${APK} ($(stat -c%s "${APK}") bytes)"

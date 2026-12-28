@@ -1475,6 +1475,16 @@ static void dispatch_cmd(worker_t *w, uint16_t op, uint16_t flags, const uint8_t
         if (plen >= sizeof(a)) { memcpy(&a, payload, sizeof(a)); glBindBuffer(a.target, a.buffer); }
         break;
     }
+    case LAR_OP_GL_DELETE_BUFFERS: {
+        int32_t n = 0;
+        if (plen >= 4) {
+            memcpy(&n, payload, 4);
+            if (n > 0 && 4u + (uint32_t)n * 4u <= plen) {
+                glDeleteBuffers((GLsizei)n, (const GLuint *)(payload + 4));
+            }
+        }
+        break;
+    }
     case LAR_OP_GL_BIND_VERTEX_ARRAY: {
         uint32_t arr = 0;
         if (plen >= 4) { memcpy(&arr, payload, 4); glBindVertexArray(arr); }
@@ -1639,8 +1649,14 @@ static void dispatch_cmd(worker_t *w, uint16_t op, uint16_t flags, const uint8_t
         if (plen < sizeof(hdr)) break;
         memcpy(&hdr, payload, sizeof(hdr));
         if (hdr.is_pbo) {
-            glTexImage2D(hdr.target, hdr.level, hdr.internalformat, hdr.width, hdr.height, hdr.border,
-                         hdr.format, hdr.type, (const void *)(uintptr_t)hdr.pbo_off);
+            GLint cur_pbo = 0;
+            glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &cur_pbo);
+            if (cur_pbo != 0) {
+                glTexImage2D(hdr.target, hdr.level, hdr.internalformat, hdr.width, hdr.height, hdr.border,
+                             hdr.format, hdr.type, (const void *)(uintptr_t)hdr.pbo_off);
+            } else {
+                LOGW("Ignoring glTexImage2D(is_pbo=1) with no PBO bound (off=0x%llx)", (unsigned long long)hdr.pbo_off);
+            }
         } else if (!hdr.has_data) {
             glTexImage2D(hdr.target, hdr.level, hdr.internalformat, hdr.width, hdr.height, hdr.border,
                          hdr.format, hdr.type, NULL);
@@ -1673,8 +1689,14 @@ static void dispatch_cmd(worker_t *w, uint16_t op, uint16_t flags, const uint8_t
         if (plen < sizeof(hdr)) break;
         memcpy(&hdr, payload, sizeof(hdr));
         if (hdr.is_pbo) {
-            glTexSubImage2D(hdr.target, hdr.level, hdr.xoff, hdr.yoff, hdr.width, hdr.height,
-                            hdr.format, hdr.type, (const void *)(uintptr_t)hdr.pbo_off);
+            GLint cur_pbo = 0;
+            glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &cur_pbo);
+            if (cur_pbo != 0) {
+                glTexSubImage2D(hdr.target, hdr.level, hdr.xoff, hdr.yoff, hdr.width, hdr.height,
+                                hdr.format, hdr.type, (const void *)(uintptr_t)hdr.pbo_off);
+            } else {
+                LOGW("Ignoring glTexSubImage2D(is_pbo=1) with no PBO bound (off=0x%llx)", (unsigned long long)hdr.pbo_off);
+            }
         } else {
             GLint ua=4, url=0, usp=0, usr=0;
             glGetIntegerv(GL_UNPACK_ALIGNMENT, &ua);
@@ -1704,8 +1726,14 @@ static void dispatch_cmd(worker_t *w, uint16_t op, uint16_t flags, const uint8_t
         if (plen < sizeof(hdr)) break;
         memcpy(&hdr, payload, sizeof(hdr));
         if (hdr.is_pbo) {
-            glTexImage3D(hdr.target, hdr.level, hdr.internalformat, hdr.width, hdr.height, hdr.depth,
-                         hdr.border, hdr.format, hdr.type, (const void *)(uintptr_t)hdr.pbo_off);
+            GLint cur_pbo = 0;
+            glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &cur_pbo);
+            if (cur_pbo != 0) {
+                glTexImage3D(hdr.target, hdr.level, hdr.internalformat, hdr.width, hdr.height, hdr.depth,
+                             hdr.border, hdr.format, hdr.type, (const void *)(uintptr_t)hdr.pbo_off);
+            } else {
+                LOGW("Ignoring glTexImage3D(is_pbo=1) with no PBO bound (off=0x%llx)", (unsigned long long)hdr.pbo_off);
+            }
         } else if (!hdr.has_data) {
             glTexImage3D(hdr.target, hdr.level, hdr.internalformat, hdr.width, hdr.height, hdr.depth,
                          hdr.border, hdr.format, hdr.type, NULL);
@@ -1744,9 +1772,15 @@ static void dispatch_cmd(worker_t *w, uint16_t op, uint16_t flags, const uint8_t
         if (plen < sizeof(hdr)) break;
         memcpy(&hdr, payload, sizeof(hdr));
         if (hdr.is_pbo) {
-            glTexSubImage3D(hdr.target, hdr.level, hdr.xoff, hdr.yoff, hdr.zoff,
-                            hdr.width, hdr.height, hdr.depth, hdr.format, hdr.type,
-                            (const void *)(uintptr_t)hdr.pbo_off);
+            GLint cur_pbo = 0;
+            glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &cur_pbo);
+            if (cur_pbo != 0) {
+                glTexSubImage3D(hdr.target, hdr.level, hdr.xoff, hdr.yoff, hdr.zoff,
+                                hdr.width, hdr.height, hdr.depth, hdr.format, hdr.type,
+                                (const void *)(uintptr_t)hdr.pbo_off);
+            } else {
+                LOGW("Ignoring glTexSubImage3D(is_pbo=1) with no PBO bound (off=0x%llx)", (unsigned long long)hdr.pbo_off);
+            }
         } else {
             GLint ua=4, url=0, usp=0, usr=0, uih=0, usi=0;
             glGetIntegerv(GL_UNPACK_ALIGNMENT, &ua);
@@ -2090,6 +2124,36 @@ static void dispatch_cmd(worker_t *w, uint16_t op, uint16_t flags, const uint8_t
         }
         GLuint real_fbo = (a.fbo == 0 && use_virt) ? w->cur_ctx->default_fbo : a.fbo;
         glBindFramebuffer(a.target, real_fbo);
+        break;
+    }
+
+    case LAR_OP_GL_DELETE_FRAMEBUFFERS: {
+        int32_t n = 0;
+        if (plen >= 4) {
+            memcpy(&n, payload, 4);
+            if (n > 0 && 4u + (uint32_t)n * 4u <= plen) {
+                const GLuint *ids = (const GLuint *)(payload + 4);
+                glDeleteFramebuffers((GLsizei)n, ids);
+                bool use_virt = (w->cur_ctx && w->cur_draw && !w->cur_draw->is_pbuffer && w->cur_ctx->default_fbo != 0);
+                if (w->cur_ctx) {
+                    bool rebind_draw = false, rebind_read = false;
+                    for (int32_t i = 0; i < n; i++) {
+                        if (ids[i] != 0 && w->cur_ctx->guest_draw_fbo == ids[i]) {
+                            w->cur_ctx->guest_draw_fbo = 0;
+                            rebind_draw = true;
+                        }
+                        if (ids[i] != 0 && w->cur_ctx->guest_read_fbo == ids[i]) {
+                            w->cur_ctx->guest_read_fbo = 0;
+                            rebind_read = true;
+                        }
+                    }
+                    if (use_virt) {
+                        if (rebind_draw) glBindFramebuffer(GL_DRAW_FRAMEBUFFER, w->cur_ctx->default_fbo);
+                        if (rebind_read) glBindFramebuffer(GL_READ_FRAMEBUFFER, w->cur_ctx->default_fbo);
+                    }
+                }
+            }
+        }
         break;
     }
 

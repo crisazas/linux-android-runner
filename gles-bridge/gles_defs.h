@@ -80,6 +80,15 @@ typedef void (*GLDEBUGPROC)(GLenum, GLenum, GLuint, GLenum, GLsizei, const GLcha
 #define GL_ELEMENT_ARRAY_BUFFER           0x8893
 #define GL_PIXEL_PACK_BUFFER              0x88EB
 #define GL_PIXEL_UNPACK_BUFFER            0x88EC
+#define GL_COPY_READ_BUFFER               0x8F36
+#define GL_COPY_WRITE_BUFFER              0x8F37
+#define GL_UNIFORM_BUFFER                 0x8A11
+#define GL_TRANSFORM_FEEDBACK_BUFFER      0x8C8E
+#define GL_SHADER_STORAGE_BUFFER          0x90D2
+#define GL_ATOMIC_COUNTER_BUFFER          0x92C0
+#define GL_DRAW_INDIRECT_BUFFER           0x8F3F
+#define GL_DISPATCH_INDIRECT_BUFFER       0x90EE
+#define GL_TEXTURE_BUFFER                 0x8C2A
 
 #define GL_UNPACK_ALIGNMENT               0x0CF5
 #define GL_UNPACK_ROW_LENGTH              0x0CF2

@@ -7,7 +7,7 @@
 
 #define LAR_MAX_ATTRIBS 16
 #define LAR_MAX_VAOS    1024
-#define LAR_MAX_MAPPED  32
+#define LAR_MAX_MAPPED  64
 
 typedef struct {
     bool enabled;
@@ -29,6 +29,7 @@ typedef struct {
 
 typedef struct {
     bool in_use;
+    uint32_t buffer_id;
     uint32_t target;
     int64_t offset;
     int64_t length;
@@ -41,6 +42,12 @@ typedef struct {
     uint32_t bound_array_buf;
     uint32_t bound_unpack_buf;
     uint32_t bound_pack_buf;
+    uint32_t bound_copy_read_buf;
+    uint32_t bound_copy_write_buf;
+    uint32_t bound_uniform_buf;
+    uint32_t bound_tf_buf;
+    uint32_t bound_ssbo_buf;
+    uint32_t bound_tex_buf;
     uint32_t bound_vao;
     int32_t unpack_alignment;
     int32_t unpack_row_length;
