@@ -29,6 +29,9 @@ class RuntimeLauncher(private val context: Context) {
         @Volatile
         private var virglServerProcess: Process? = null
 
+        @Volatile
+        private var glesServerProcess: Process? = null
+
         fun stopRootlessPulseAudio() {
             val p = rootlessPulseProcess
             rootlessPulseProcess = null
@@ -45,7 +48,27 @@ class RuntimeLauncher(private val context: Context) {
             }
         }
 
+        fun stopGlesServer(runDir: File? = null) {
+            val p = glesServerProcess
+            glesServerProcess = null
+            if (p != null && p.isAlive) {
+                try {
+                    p.destroy()
+                    val deadline = System.currentTimeMillis() + 300L
+                    while (p.isAlive && System.currentTimeMillis() < deadline) {
+                        Thread.sleep(20)
+                    }
+                    if (p.isAlive) p.destroyForcibly()
+                } catch (_: Throwable) {
+                }
+            }
+            if (runDir != null) {
+                File(runDir, "lar-gles.sock").delete()
+            }
+        }
+
         fun stopVirglServer(runDir: File? = null) {
+            stopGlesServer(runDir)
             val p = virglServerProcess
             virglServerProcess = null
             if (p != null && p.isAlive) {
@@ -82,6 +105,18 @@ class RuntimeLauncher(private val context: Context) {
 
     val virglServerBin: File
         get() = File(nativeLibDir, "libvirgl_server.so")
+
+    val glesServerBin: File
+        get() = File(nativeLibDir, "liblar_gles_server.so")
+
+    val guestEglSo: File
+        get() = File(nativeLibDir, "liblar_guest_egl.so")
+
+    val guestGlesv2So: File
+        get() = File(nativeLibDir, "liblar_guest_glesv2.so")
+
+    val guestWlEglSo: File
+        get() = File(nativeLibDir, "liblar_guest_wl_egl.so")
 
     val defaultRootfsDir: File
         get() = File(context.filesDir, "rootfs")
@@ -208,6 +243,117 @@ class RuntimeLauncher(private val context: Context) {
     }
 
     /**
+     * Stages the direct native GLES3 / EGL pass-through client libraries (`libEGL.so.1`,
+     * `libGLESv2.so.2`, `libwayland-egl.so.1`) into `<rootfs>/opt/lar-gles/` so guest apps
+     * bypass Mesa Gallium/TGSI/VirGL translation and talk directly to Android's native
+     * EGL/GLES 3.2 driver over a lock-free 8 MiB memfd ring buffer + AFBC zero-copy AHBs.
+     */
+    fun ensureGlesBridgeStaged(rootfs: File): Boolean {
+        if (!glesServerBin.isFile || !guestEglSo.isFile || !guestGlesv2So.isFile || !guestWlEglSo.isFile) {
+            return false
+        }
+        return try {
+            val dir = File(rootfs, "opt/lar-gles")
+            dir.mkdirs()
+            val files = listOf(
+                guestEglSo to "libEGL.so.1",
+                guestGlesv2So to "libGLESv2.so.2",
+                guestWlEglSo to "libwayland-egl.so.1"
+            )
+            for ((src, dstName) in files) {
+                val dst = File(dir, dstName)
+                val needsCopy = if (!dst.isFile || dst.length() != src.length()) {
+                    true
+                } else {
+                    !src.readBytes().contentEquals(dst.readBytes())
+                }
+                if (needsCopy) {
+                    val tmp = File(dir, ".$dstName.tmp")
+                    src.inputStream().use { input ->
+                        tmp.outputStream().use { output -> input.copyTo(output) }
+                    }
+                    tmp.setReadable(true, false)
+                    tmp.setExecutable(true, false)
+                    if (!tmp.renameTo(dst)) {
+                        dst.delete()
+                        tmp.renameTo(dst)
+                    }
+                }
+                dst.setReadable(true, false)
+                dst.setExecutable(true, false)
+            }
+            val links = listOf(
+                "libEGL.so" to "libEGL.so.1",
+                "libGLESv2.so" to "libGLESv2.so.2",
+                "libGL.so.1" to "libGLESv2.so.2",
+                "libGL.so" to "libGLESv2.so.2",
+                "libwayland-egl.so" to "libwayland-egl.so.1"
+            )
+            for ((linkName, targetName) in links) {
+                val linkFile = File(dir, linkName)
+                if (!linkFile.exists()) {
+                    try {
+                        android.system.Os.symlink(targetName, linkFile.absolutePath)
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+            true
+        } catch (t: Throwable) {
+            Log.w(TAG, "Failed to stage native GLES3 bridge: ${t.message}")
+            false
+        }
+    }
+
+    /**
+     * Ensures the native Android Bionic GLES3 pass-through server (`liblar_gles_server.so`)
+     * is listening on `<runDir>/lar-gles.sock` and connected to `lar-ahb.sock`.
+     */
+    fun ensureGlesServerRunning(): Boolean {
+        val bin = glesServerBin
+        if (!bin.isFile) return false
+        val sock = File(waylandRunDir, "lar-gles.sock")
+        val existing = glesServerProcess
+        if (existing != null && existing.isAlive && sock.exists()) {
+            return true
+        }
+        stopGlesServer(waylandRunDir)
+        return try {
+            sock.delete()
+            val devNull = File("/dev/null")
+            val pb = ProcessBuilder(
+                bin.absolutePath,
+                "--socket-path",
+                sock.absolutePath
+            )
+            pb.environment()["LAR_AHB_SOCK"] = File(waylandRunDir, "lar-ahb.sock").absolutePath
+            val proc = pb
+                .redirectOutput(ProcessBuilder.Redirect.to(devNull))
+                .redirectError(ProcessBuilder.Redirect.to(devNull))
+                .start()
+            glesServerProcess = proc
+            val deadline = System.currentTimeMillis() + 1000L
+            while (!sock.exists() && proc.isAlive && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20)
+            }
+            if (sock.exists() && proc.isAlive) {
+                sock.setReadable(true, false)
+                sock.setWritable(true, false)
+                Log.i(TAG, "Native GLES3 server listening at ${sock.absolutePath}")
+                true
+            } else {
+                Log.w(TAG, "Native GLES3 server failed to bind ${sock.absolutePath}")
+                stopGlesServer(waylandRunDir)
+                false
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Failed to start native GLES3 server: ${t.message}")
+            stopGlesServer(waylandRunDir)
+            false
+        }
+    }
+
+    /**
      * Ensures Firefox ESR has system-wide GPU WebRender / WebGL / VA-API prefs enabled
      * when hardware GPU acceleration (Turnip+Zink or VirGL) is active.
      */
@@ -226,20 +372,37 @@ class RuntimeLauncher(private val context: Context) {
                     "pref(\"media.ffmpeg.vaapi.enabled\", true);\n"
             }
             ActiveGpuBackend.VIRGL_GLES -> {
-                // Upstream Mesa virgl_vtest_winsys shares one unlocked Unix socket per EGLDisplay.
-                // Run WebGL on WebRender's Renderer thread (webgl.use-canvas-render-thread=false)
-                // and mark GL non-threadsafe so WebRender + WebGL share the Mali/VirGL GPU cleanly
-                // with zero multi-thread socket stream desynchronization.
-                "// Managed by Linux Runner: enable VirGL Hardware WebRender, thread-safe WebGL, and MediaCodec VA-API.\n" +
-                    "pref(\"gfx.webrender.all\", true);\n" +
-                    "pref(\"gfx.webrender.software\", false);\n" +
-                    "pref(\"gfx.webrender.max-partial-present-rects\", 0);\n" +
-                    "pref(\"webgl.force-enabled\", true);\n" +
-                    "pref(\"webgl.use-canvas-render-thread\", false);\n" +
-                    "pref(\"webgl.threadsafe-gl.force-disabled\", true);\n" +
-                    "pref(\"gfx.canvas.accelerated\", false);\n" +
-                    "pref(\"layers.acceleration.force-enabled\", true);\n" +
-                    "pref(\"media.ffmpeg.vaapi.enabled\", true);\n"
+                val nativeGlesActive = glesServerBin.isFile && guestEglSo.isFile
+                if (nativeGlesActive) {
+                    // Direct Native GLES3 / EGL Pass-Through Bridge:
+                    // - Full multi-thread safety (per-thread 8 MiB memfd ring buffers)
+                    // - Native EGL_KHR_gl_texture_2D_image + GL_OES_EGL_image unlocks Firefox
+                    //   WebGL SurfaceFactory_EGLImage (eliminating 1024x1024 glReadPixels!)
+                    "// Managed by Linux Runner: Native GLES3 Bridge Hardware WebRender, Zero-Copy EGLImage WebGL, and MediaCodec VA-API.\n" +
+                        "pref(\"gfx.webrender.all\", true);\n" +
+                        "pref(\"gfx.webrender.software\", false);\n" +
+                        "pref(\"gfx.webrender.max-partial-present-rects\", 0);\n" +
+                        "pref(\"webgl.force-enabled\", true);\n" +
+                        "pref(\"webgl.enable-egl-image\", true);\n" +
+                        "pref(\"widget.dmabuf.webgl.enabled\", false);\n" +
+                        "pref(\"webgl.use-canvas-render-thread\", true);\n" +
+                        "pref(\"webgl.threadsafe-gl.force-disabled\", false);\n" +
+                        "pref(\"gfx.canvas.accelerated\", false);\n" +
+                        "pref(\"layers.acceleration.force-enabled\", true);\n" +
+                        "pref(\"media.ffmpeg.vaapi.enabled\", true);\n"
+                } else {
+                    // Fallback: Upstream Mesa virgl_vtest_winsys shares one unlocked Unix socket per EGLDisplay.
+                    "// Managed by Linux Runner: enable VirGL Hardware WebRender, thread-safe WebGL, and MediaCodec VA-API.\n" +
+                        "pref(\"gfx.webrender.all\", true);\n" +
+                        "pref(\"gfx.webrender.software\", false);\n" +
+                        "pref(\"gfx.webrender.max-partial-present-rects\", 0);\n" +
+                        "pref(\"webgl.force-enabled\", true);\n" +
+                        "pref(\"webgl.use-canvas-render-thread\", false);\n" +
+                        "pref(\"webgl.threadsafe-gl.force-disabled\", true);\n" +
+                        "pref(\"gfx.canvas.accelerated\", false);\n" +
+                        "pref(\"layers.acceleration.force-enabled\", true);\n" +
+                        "pref(\"media.ffmpeg.vaapi.enabled\", true);\n"
+                }
             }
             ActiveGpuBackend.SOFTWARE -> {
                 "// Managed by Linux Runner: software WebRender fallback (GPU paused).\n" +
@@ -364,6 +527,11 @@ class RuntimeLauncher(private val context: Context) {
         val isGlibc = File(rootfs, "etc/debian_version").isFile
         val virglReady = isGlibc && virglServerBin.isFile
         val gpuBackend = DeviceProfile.resolveActiveGpuBackend(rootfs, enableTurnip, virglReady)
+        val glesBridgeStaged = if (gpuBackend == ActiveGpuBackend.VIRGL_GLES && isGlibc && enableWayland) {
+            ensureGlesBridgeStaged(rootfs)
+        } else {
+            false
+        }
         val virglGuestSock = if (gpuBackend == ActiveGpuBackend.VIRGL_GLES && enableWayland) {
             // In Rootless Mode, lar_exec_shim.c maps `/run/lar/<name>` to `$LAR_RUN_DIR/<name>`.
             "/run/lar/virgl-vtest"
@@ -400,10 +568,14 @@ class RuntimeLauncher(private val context: Context) {
                 args += listOf("--env", "LIBVA_DRIVERS_PATH=$guestRunDir")
                 args += listOf("--env", "LAR_VPU_SOCKET=$guestRunDir/vpu-codec")
             }
-            if ((gpuBackend == ActiveGpuBackend.TURNIP_ZINK || gpuBackend == ActiveGpuBackend.VIRGL_GLES) &&
+            if ((gpuBackend == ActiveGpuBackend.TURNIP_ZINK || (gpuBackend == ActiveGpuBackend.VIRGL_GLES && !glesBridgeStaged)) &&
                 zinkWsiStaged && isGlibc
             ) {
                 args += listOf("--env", "LD_PRELOAD=$guestRunDir/liblar_zink_wsi.so")
+            }
+            if (glesBridgeStaged) {
+                args += listOf("--env", "LD_LIBRARY_PATH=/opt/lar-gles")
+                args += listOf("--env", "LAR_GLES_SOCK=/run/lar/lar-gles.sock")
             }
             for ((k, v) in DeviceProfile.universalGuestEnv(rootfs, enableTurnip, guestCommand, virglGuestSock)) {
                 args += listOf("--env", "$k=$v")
@@ -476,6 +648,7 @@ class RuntimeLauncher(private val context: Context) {
         val gpuBackend = DeviceProfile.resolveActiveGpuBackend(rootfs, enableTurnip, virglServerBin.isFile)
         if (gpuBackend == ActiveGpuBackend.VIRGL_GLES) {
             ensureVirglServerRunning()
+            ensureGlesServerRunning()
         }
         // Auto-start PulseAudio daemon routed to Android AAudio if installed in the rootfs.
         val pulseBin = File(rootfs, "usr/bin/pulseaudio")

@@ -1,6 +1,7 @@
 # Rust
 /core-runtime/target/
 /wayland-bridge/target/
+/gles-bridge/build/
 **/*.rs.bk
 
 # Test artifacts & downloaded rootfs

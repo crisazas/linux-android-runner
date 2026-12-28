@@ -785,7 +785,26 @@ impl CompositorState {
 
     fn buffer_dimensions(&self, buf: &wl_buffer::WlBuffer) -> Option<(i32, i32)> {
         match self.buffers.get(&buf.id())? {
-            BufferBacking::Shm(info) => Some((info.width, info.height)),
+            BufferBacking::Shm(info) => {
+                // Native GLES3 bridge sends 32-byte (8x1) zero-copy AHB token buffers whose
+                // true presentation dimensions live inside the 'LARZ'/'AHB1' header.
+                if info.width == 8 && info.height == 1 {
+                    if let Ok(pool) = info.pool.lock() {
+                        if let Some(bytes) = pool.slice(info.offset, 32) {
+                            let m0 = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+                            let m1 = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+                            if m0 == 0x5A52_414C && m1 == 0x3142_4841 {
+                                let aw = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as i32;
+                                let ah = u32::from_le_bytes(bytes[20..24].try_into().unwrap()) as i32;
+                                if aw > 0 && ah > 0 {
+                                    return Some((aw, ah));
+                                }
+                            }
+                        }
+                    }
+                }
+                Some((info.width, info.height))
+            }
             BufferBacking::Dmabuf(db) => Some((db.width, db.height)),
         }
     }
@@ -982,6 +1001,8 @@ impl CompositorState {
                         (info.height.max(0) as usize).saturating_mul(info.stride.max(0) as usize);
                     if let Some(pixels) = pool_guards[*pool_idx].slice(info.offset, byte_len) {
                         let mut ahb_overlay: Option<OverlaySource<'_>> = None;
+                        let mut ov_w = info.width;
+                        let mut ov_h = info.height;
                         if pixels.len() >= 32 {
                             let m0 = u32::from_le_bytes(pixels[0..4].try_into().unwrap());
                             let m1 = u32::from_le_bytes(pixels[4..8].try_into().unwrap());
@@ -993,8 +1014,13 @@ impl CompositorState {
                                     u32::from_le_bytes(pixels[20..24].try_into().unwrap()) as i32;
                                 let ahb_flags =
                                     u32::from_le_bytes(pixels[28..32].try_into().unwrap());
-                                if ahb_w == info.width && ahb_h == info.height {
+                                let is_token_buf = info.width == 8 && info.height == 1;
+                                if (ahb_w == info.width && ahb_h == info.height)
+                                    || (is_token_buf && ahb_w > 0 && ahb_h > 0)
+                                {
                                     if let Some(ahb_buf) = ahb::lookup_ahb_by_token(tok) {
+                                        ov_w = ahb_w;
+                                        ov_h = ahb_h;
                                         ahb_overlay = Some(OverlaySource::Ahb {
                                             ahb: ahb_buf,
                                             token_id: tok,
@@ -1009,8 +1035,8 @@ impl CompositorState {
                             surface_key: *surface_key,
                             x: *x,
                             y: *y,
-                            width: info.width,
-                            height: info.height,
+                            width: ov_w,
+                            height: ov_h,
                             source: ahb_overlay.unwrap_or(OverlaySource::Shm {
                                 pixels,
                                 stride: info.stride,
@@ -1072,7 +1098,10 @@ impl CompositorState {
                             let ahb_w = u32::from_le_bytes(pixels[16..20].try_into().unwrap()) as i32;
                             let ahb_h = u32::from_le_bytes(pixels[20..24].try_into().unwrap()) as i32;
                             let ahb_flags = u32::from_le_bytes(pixels[28..32].try_into().unwrap());
-                            if ahb_w == info.width && ahb_h == info.height {
+                            let is_token_buf = info.width == 8 && info.height == 1;
+                            if (ahb_w == info.width && ahb_h == info.height)
+                                || (is_token_buf && ahb_w > 0 && ahb_h > 0)
+                            {
                                 if let Some(ahb_buf) = ahb::lookup_ahb_by_token(tok) {
                                     let ahb_flip_y = (ahb_flags & 1) != 0;
                                     let ahb_opaque = (ahb_flags & 2) != 0;

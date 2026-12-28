@@ -13,15 +13,18 @@ fi
 echo "[build-android] 1/5 Building aarch64 liblar_exec_shim.so..."
 "${REPO_ROOT}/scripts/build-shim.sh" aarch64
 
-echo "[build-android] 2/5 Building aarch64-linux-android libvirgl_server.so..."
+echo "[build-android] 2/6 Building aarch64-linux-android libvirgl_server.so..."
 "${REPO_ROOT}/scripts/build-virgl.sh"
 
-echo "[build-android] 3/5 Building aarch64-linux-android core-runtime..."
+echo "[build-android] 3/6 Building native GLES3 / EGL pass-through bridge..."
+"${REPO_ROOT}/gles-bridge/build-gles-bridge.sh"
+
+echo "[build-android] 4/6 Building aarch64-linux-android core-runtime..."
 CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${NDK_CLANG}" \
   cargo build --release --target aarch64-linux-android \
   --manifest-path "${REPO_ROOT}/core-runtime/Cargo.toml"
 
-echo "[build-android] 4/5 Building aarch64-linux-android wayland-bridge..."
+echo "[build-android] 5/6 Building aarch64-linux-android wayland-bridge..."
 CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${NDK_CLANG}" \
   cargo build --release --target aarch64-linux-android \
   --manifest-path "${REPO_ROOT}/wayland-bridge/Cargo.toml"
@@ -33,12 +36,16 @@ cp "${REPO_ROOT}/core-runtime/target/aarch64-linux-android/release/liblar_spirv_
 cp "${REPO_ROOT}/core-runtime/target/aarch64-linux-android/release/liblar_vaapi_drv.so" "${JNI_DIR}/liblar_vaapi_drv.so"
 cp "${REPO_ROOT}/core-runtime/target/aarch64-linux-android/release/liblar_zink_wsi.so" "${JNI_DIR}/liblar_zink_wsi.so"
 cp "${REPO_ROOT}/core-runtime/target/aarch64-linux-android/release/libvirgl_server.so" "${JNI_DIR}/libvirgl_server.so"
+cp "${REPO_ROOT}/core-runtime/target/aarch64-linux-android/release/liblar_gles_server.so" "${JNI_DIR}/liblar_gles_server.so"
+cp "${REPO_ROOT}/core-runtime/target/aarch64-linux-android/release/liblar_guest_egl.so" "${JNI_DIR}/liblar_guest_egl.so"
+cp "${REPO_ROOT}/core-runtime/target/aarch64-linux-android/release/liblar_guest_glesv2.so" "${JNI_DIR}/liblar_guest_glesv2.so"
+cp "${REPO_ROOT}/core-runtime/target/aarch64-linux-android/release/liblar_guest_wl_egl.so" "${JNI_DIR}/liblar_guest_wl_egl.so"
 cp "${REPO_ROOT}/wayland-bridge/target/aarch64-linux-android/release/libwayland_bridge.so" "${JNI_DIR}/libwayland_bridge.so"
 
 echo "[build-android] Staged jniLibs/arm64-v8a:"
 ls -lh "${JNI_DIR}"
 
-echo "[build-android] 5/5 Assembling Android debug APK..."
+echo "[build-android] 6/6 Assembling Android debug APK..."
 GRADLE_BIN="$(find "${HOME}/.gradle/wrapper/dists/gradle-9.8.0-bin" "${HOME}/.gradle/wrapper/dists/gradle-9.7.1-bin" -path '*/bin/gradle' -type f 2>/dev/null | head -n 1 || true)"
 if [[ -z "${GRADLE_BIN}" ]]; then
   GRADLE_BIN="$(command -v gradle || true)"
