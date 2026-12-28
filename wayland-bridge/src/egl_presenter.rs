@@ -363,6 +363,10 @@ mod imp {
         len: usize,
     }
 
+    thread_local! {
+        static CURRENT_EGL: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    }
+
     pub struct EglPresenter {
         display: EGLDisplay,
         context: EGLContext,
@@ -370,9 +374,11 @@ mod imp {
         shm_prog: c_uint,
         shm_u_tex: c_int,
         shm_u_swizzle: c_int,
-        shm_tex: c_uint,
-        shm_tex_w: i32,
-        shm_tex_h: i32,
+        // Ping-pong texture pair: full-frame uploads alternate textures to avoid stalling
+        // the GPU on an in-flight draw; partial-damage updates patch the active texture.
+        shm_tex: [c_uint; 2],
+        shm_tex_idx: usize,
+        shm_tex_dims: [(i32, i32); 2],
         popup_tex: c_uint,
         overlay_tex_cache: std::collections::HashMap<u64, CachedOverlayTex>,
         ext_prog: c_uint,
@@ -444,10 +450,12 @@ mod imp {
             }
 
             if eglMakeCurrent(display, surface, surface, context) == EGL_FALSE {
+                CURRENT_EGL.with(|c| c.set((0, 0)));
                 eglDestroySurface(display, surface);
                 eglDestroyContext(display, context);
                 return None;
             }
+            CURRENT_EGL.with(|c| c.set((surface as usize, context as usize)));
             // Use swap interval 0 so eglSwapBuffers never stalls the single Wayland compositor
             // loop waiting for SurfaceFlinger VSync (BLASTBufferQueue already triple-buffers
             // and VSync-locks display presentation automatically).
@@ -474,17 +482,19 @@ mod imp {
                 (-1, -1)
             };
 
-            let mut texs = [0u32; 3];
-            glGenTextures(3, texs.as_mut_ptr());
-            let shm_tex = texs[0];
-            let ext_tex = texs[1];
-            let popup_tex = texs[2];
+            let mut texs = [0u32; 4];
+            glGenTextures(4, texs.as_mut_ptr());
+            let shm_tex = [texs[0], texs[1]];
+            let ext_tex = texs[2];
+            let popup_tex = texs[3];
 
-            glBindTexture(GL_TEXTURE_2D, shm_tex);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            for &t in &shm_tex {
+                glBindTexture(GL_TEXTURE_2D, t);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            }
 
             glBindTexture(GL_TEXTURE_2D, popup_tex);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -561,8 +571,8 @@ mod imp {
                 shm_u_tex,
                 shm_u_swizzle,
                 shm_tex,
-                shm_tex_w: 0,
-                shm_tex_h: 0,
+                shm_tex_idx: 0,
+                shm_tex_dims: [(0, 0), (0, 0)],
                 popup_tex,
                 overlay_tex_cache: std::collections::HashMap::new(),
                 ext_prog,
@@ -598,9 +608,7 @@ mod imp {
         pub fn evict_overlay_surface(&mut self, surface_key: u64) {
             if let Some(entry) = self.overlay_tex_cache.remove(&surface_key) {
                 unsafe {
-                    if eglMakeCurrent(self.display, self.surface, self.surface, self.context)
-                        != EGL_FALSE
-                    {
+                    if self.make_current() {
                         glDeleteTextures(1, &entry.tex);
                     }
                 }
@@ -628,9 +636,7 @@ mod imp {
             }
 
             unsafe {
-                if eglMakeCurrent(self.display, self.surface, self.surface, self.context)
-                    == EGL_FALSE
-                {
+                if !self.make_current() {
                     return false;
                 }
 
@@ -644,12 +650,23 @@ mod imp {
                 }
                 glViewport(dst_x, surf_h - dst_y_top - dst_h, dst_w, dst_h);
 
+                let clamped_damage = damage.and_then(|r| r.clamp(width, height));
+                let is_full_update = match clamped_damage {
+                    None => true,
+                    Some(r) => r.x == 0 && r.y == 0 && r.width == width && r.height == height,
+                };
+                if is_full_update {
+                    self.shm_tex_idx ^= 1;
+                }
+                let idx = self.shm_tex_idx;
+                let tex = self.shm_tex[idx];
+
                 glActiveTexture(GL_TEXTURE0);
-                glBindTexture(GL_TEXTURE_2D, self.shm_tex);
+                glBindTexture(GL_TEXTURE_2D, tex);
                 glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
                 glPixelStorei(GL_UNPACK_ROW_LENGTH, stride / 4);
 
-                if self.shm_tex_w != width || self.shm_tex_h != height {
+                if self.shm_tex_dims[idx] != (width, height) {
                     glTexImage2D(
                         GL_TEXTURE_2D,
                         0,
@@ -661,9 +678,8 @@ mod imp {
                         GL_UNSIGNED_BYTE,
                         src.as_ptr() as *const c_void,
                     );
-                    self.shm_tex_w = width;
-                    self.shm_tex_h = height;
-                } else if let Some(rect) = damage.and_then(|r| r.clamp(width, height)) {
+                    self.shm_tex_dims[idx] = (width, height);
+                } else if let Some(rect) = clamped_damage.filter(|_| !is_full_update) {
                     // Partial damage upload: upload ONLY the dirty sub-rectangle to GPU!
                     glPixelStorei(GL_UNPACK_SKIP_PIXELS, rect.x);
                     glPixelStorei(GL_UNPACK_SKIP_ROWS, rect.y);
@@ -1097,9 +1113,7 @@ mod imp {
             {
                 let bind_img = self.gl_egl_image_target_tex2d.unwrap();
                 unsafe {
-                    if eglMakeCurrent(self.display, self.surface, self.surface, self.context)
-                        != EGL_FALSE
-                    {
+                    if self.make_current() {
                         if let Some((img, swizzle)) = self.get_or_create_egl_image(info) {
                             let (surf_w, surf_h) = self.surface_size(info.width, info.height);
                             let (dst_x, dst_y_top, dst_w, dst_h) =
@@ -1228,6 +1242,19 @@ mod imp {
             ok
         }
 
+        unsafe fn make_current(&self) -> bool {
+            let key = (self.surface as usize, self.context as usize);
+            if CURRENT_EGL.with(|c| c.get() == key) {
+                return true;
+            }
+            if eglMakeCurrent(self.display, self.surface, self.surface, self.context) == EGL_FALSE {
+                CURRENT_EGL.with(|c| c.set((0, 0)));
+                return false;
+            }
+            CURRENT_EGL.with(|c| c.set(key));
+            true
+        }
+
         unsafe fn surface_size(&self, fallback_w: i32, fallback_h: i32) -> (i32, i32) {
             let mut w = 0;
             let mut h = 0;
@@ -1252,8 +1279,8 @@ mod imp {
                 for (_, entry) in self.overlay_tex_cache.drain() {
                     glDeleteTextures(1, &entry.tex);
                 }
-                let texs = [self.shm_tex, self.ext_tex, self.popup_tex];
-                glDeleteTextures(3, texs.as_ptr());
+                let texs = [self.shm_tex[0], self.shm_tex[1], self.ext_tex, self.popup_tex];
+                glDeleteTextures(4, texs.as_ptr());
                 if self.shm_prog != 0 {
                     glDeleteProgram(self.shm_prog);
                 }
@@ -1266,6 +1293,7 @@ mod imp {
                     EGL_NO_SURFACE,
                     EGL_NO_CONTEXT,
                 );
+                CURRENT_EGL.with(|c| c.set((0, 0)));
                 let _ = eglDestroySurface(self.display, self.surface);
                 let _ = eglDestroyContext(self.display, self.context);
             }

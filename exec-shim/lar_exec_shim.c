@@ -892,6 +892,9 @@ static int prepare_exec_plan(
     plan->argv_storage[na++] = plan->exec_path;
     plan->argv_storage[na++] = "--argv0";
     plan->argv_storage[na++] = (argv[0] && argv[0][0]) ? argv[0] : (char *)virtual_input;
+    if (s_starts_with(s_basename(plan->exec_path), "ld-linux")) {
+        plan->argv_storage[na++] = "--inhibit-cache";
+    }
     if (plan->libpath_buf[0] != '\0') {
         plan->argv_storage[na++] = "--library-path";
         plan->argv_storage[na++] = plan->libpath_buf;

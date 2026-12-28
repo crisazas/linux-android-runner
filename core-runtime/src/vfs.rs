@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -8,6 +8,14 @@ use crate::BindMount;
 
 const MAX_SYMLINK_DEPTH: usize = 40;
 const MAX_SYMLINK_CACHE: usize = 4096;
+const MAX_MISSING_DIR_CACHE: usize = 512;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectOpenProbe {
+    RegularOrRelSymlink,
+    AbsSymlink,
+    NotFound,
+}
 
 #[derive(Debug)]
 pub struct Vfs {
@@ -19,6 +27,9 @@ pub struct Vfs {
     symlink_cache: RwLock<HashMap<PathBuf, Option<PathBuf>>>,
     /// Full normalized virtual path -> TranslatedPath cache for O(1) repeated lookups.
     path_cache: RwLock<HashMap<(bool, String), TranslatedPath>>,
+    /// Cache of known-missing loader probe directories (e.g. `glibc-hwcaps`, `tls`) so
+    /// repeated dynamic-linker `.so` probes return ENOENT in O(1) without kernel lstat().
+    missing_probe_dirs: RwLock<HashSet<PathBuf>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +67,7 @@ impl Vfs {
             bind_prefixes,
             symlink_cache: RwLock::new(HashMap::with_capacity(512)),
             path_cache: RwLock::new(HashMap::with_capacity(512)),
+            missing_probe_dirs: RwLock::new(HashSet::with_capacity(64)),
         })
     }
 
@@ -66,10 +78,73 @@ impl Vfs {
         if let Ok(mut pcache) = self.path_cache.write() {
             pcache.clear();
         }
+        if let Ok(mut mcache) = self.missing_probe_dirs.write() {
+            mcache.clear();
+        }
     }
 
     pub fn lookup_symlink_target(&self, host_path: &Path) -> Option<PathBuf> {
         self.lookup_symlink(host_path)
+    }
+
+    /// Fast probe for direct in-rootfs `openat` calls (e.g. `ld-linux` loading `.so` files):
+    /// avoids a redundant kernel path walk on `ENOENT` and caches missing `glibc-hwcaps`/`tls`
+    /// loader probe directories in RAM.
+    pub fn probe_direct_open(&self, host_path: &Path) -> DirectOpenProbe {
+        if let Ok(cache) = self.symlink_cache.read() {
+            if let Some(entry) = cache.get(host_path) {
+                return if entry.as_ref().map(|t| t.is_absolute()).unwrap_or(false) {
+                    DirectOpenProbe::AbsSymlink
+                } else {
+                    DirectOpenProbe::RegularOrRelSymlink
+                };
+            }
+        }
+        if let Some(parent) = host_path.parent() {
+            if let Ok(mcache) = self.missing_probe_dirs.read() {
+                if mcache.contains(parent) {
+                    return DirectOpenProbe::NotFound;
+                }
+            }
+        }
+        match fs::symlink_metadata(host_path) {
+            Ok(meta) => {
+                let target = if meta.file_type().is_symlink() {
+                    fs::read_link(host_path).ok()
+                } else {
+                    None
+                };
+                let is_abs = target.as_ref().map(|t| t.is_absolute()).unwrap_or(false);
+                if let Ok(mut cache) = self.symlink_cache.write() {
+                    if cache.len() >= MAX_SYMLINK_CACHE {
+                        cache.clear();
+                    }
+                    cache.insert(host_path.to_path_buf(), target);
+                }
+                if is_abs {
+                    DirectOpenProbe::AbsSymlink
+                } else {
+                    DirectOpenProbe::RegularOrRelSymlink
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if let Some(parent) = host_path.parent() {
+                    let ps = parent.to_string_lossy();
+                    if (ps.contains("/glibc-hwcaps") || ps.contains("/tls/"))
+                        && fs::symlink_metadata(parent).is_err()
+                    {
+                        if let Ok(mut mcache) = self.missing_probe_dirs.write() {
+                            if mcache.len() >= MAX_MISSING_DIR_CACHE {
+                                mcache.clear();
+                            }
+                            mcache.insert(parent.to_path_buf());
+                        }
+                    }
+                }
+                DirectOpenProbe::NotFound
+            }
+            Err(_) => DirectOpenProbe::RegularOrRelSymlink,
+        }
     }
 
     fn lookup_symlink(&self, host_path: &Path) -> Option<PathBuf> {

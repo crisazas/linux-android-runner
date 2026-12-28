@@ -88,13 +88,17 @@ fn open_impl(
                 if raw_as_path.starts_with(state.vfs.rootfs())
                     && raw_as_path.file_name().and_then(|n| n.to_str()) != Some(".lar_vpu_renderD128")
                 {
-                    let is_abs_symlink = state
-                        .vfs
-                        .lookup_symlink_target(raw_as_path)
-                        .map(|t| t.is_absolute())
-                        .unwrap_or(false);
-                    if !is_abs_symlink {
-                        return seccomp::respond_continue(state.listener_fd, notif.id);
+                    match state.vfs.probe_direct_open(raw_as_path) {
+                        crate::vfs::DirectOpenProbe::RegularOrRelSymlink => {
+                            return seccomp::respond_continue(state.listener_fd, notif.id);
+                        }
+                        crate::vfs::DirectOpenProbe::NotFound if (flags & libc::O_CREAT) == 0 => {
+                            return seccomp::respond_errno(state.listener_fd, notif.id, libc::ENOENT);
+                        }
+                        crate::vfs::DirectOpenProbe::NotFound => {
+                            return seccomp::respond_continue(state.listener_fd, notif.id);
+                        }
+                        crate::vfs::DirectOpenProbe::AbsSymlink => {}
                     }
                 }
                 (raw_as_path.to_path_buf(), false, false)

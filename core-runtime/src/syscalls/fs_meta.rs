@@ -56,16 +56,39 @@ pub fn handle_newfstatat(state: &SupervisorState, notif: &SeccompNotif) -> io::R
     if (flags & AT_EMPTY_PATH) != 0 {
         let s = mem::read_c_string(notif.pid, path_ptr, 4).unwrap_or_default();
         if s.is_empty() {
-            // Operating on an open fd (glibc fstat on aarch64). If it points inside our
-            // rootfs or bind mounts (e.g. /run/lar), stat it here so st_uid/st_gid = 0,
-            // falling back to native kernel fstat if unlinked (" (deleted)").
-            let proc_fd = std::path::PathBuf::from(format!("/proc/{}/fd/{}", notif.pid, dirfd));
-            if let Ok(target) = std::fs::read_link(&proc_fd) {
-                if is_deleted_proc_target(target.as_os_str().as_bytes()) {
-                    return seccomp::respond_continue(state.listener_fd, notif.id);
-                }
-                if state.vfs.is_inside_rootfs(&target) {
-                    return stat_host_path_or_continue(state, notif, &target, statbuf_ptr, 0, true);
+            // Operating on an open fd (glibc fstat on aarch64). Use zero-heap stack buffers
+            // to stat in-rootfs paths with st_uid/st_gid = 0, falling back to native kernel
+            // fstat for sockets, pipes, and unlinked (" (deleted)") fds.
+            if dirfd >= 0 {
+                let mut proc_buf = [0u8; 64];
+                let mut cursor = std::io::Cursor::new(&mut proc_buf[..63]);
+                use std::io::Write;
+                if write!(cursor, "/proc/{}/fd/{}", notif.pid, dirfd).is_ok() {
+                    let mut link_buf = [0u8; 512];
+                    let n = unsafe {
+                        libc::readlink(
+                            proc_buf.as_ptr() as *const libc::c_char,
+                            link_buf.as_mut_ptr() as *mut libc::c_char,
+                            link_buf.len() - 1,
+                        )
+                    };
+                    if n > 0 && link_buf[0] == b'/' {
+                        let target_bytes = &link_buf[..n as usize];
+                        if is_deleted_proc_target(target_bytes) {
+                            return seccomp::respond_continue(state.listener_fd, notif.id);
+                        }
+                        let target = Path::new(std::ffi::OsStr::from_bytes(target_bytes));
+                        if state.vfs.is_inside_rootfs(target) {
+                            return stat_host_path_or_continue(
+                                state,
+                                notif,
+                                target,
+                                statbuf_ptr,
+                                0,
+                                true,
+                            );
+                        }
+                    }
                 }
             }
             return seccomp::respond_continue(state.listener_fd, notif.id);

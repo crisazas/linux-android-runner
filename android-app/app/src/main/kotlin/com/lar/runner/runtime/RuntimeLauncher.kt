@@ -231,7 +231,7 @@ class RuntimeLauncher(private val context: Context) {
                 "// Managed by Linux Runner: enable VirGL Hardware WebRender, thread-safe WebGL, and MediaCodec VA-API.\n" +
                     "pref(\"gfx.webrender.all\", true);\n" +
                     "pref(\"gfx.webrender.software\", false);\n" +
-                    "pref(\"gfx.webrender.max-partial-present-rects\", 0);\n" +
+                    "pref(\"gfx.webrender.max-partial-present-rects\", 4);\n" +
                     "pref(\"webgl.force-enabled\", true);\n" +
                     "pref(\"webgl.use-canvas-render-thread\", false);\n" +
                     "pref(\"webgl.threadsafe-gl.force-disabled\", true);\n" +

@@ -133,10 +133,14 @@ fn prepare_launch_recursive(
         }
         let lib_path = lib_dirs.join(":");
 
-        let mut argv = Vec::with_capacity(extra_args.len() + 6);
+        let mut argv = Vec::with_capacity(extra_args.len() + 7);
         argv.push(interp_translated.host_path.to_string_lossy().into_owned());
         argv.push("--argv0".to_string());
         argv.push(argv0.to_string());
+        if interp_virtual.contains("ld-linux") {
+            // Skip stale /etc/ld.so.cache lookups since --library-path points directly into rootfs.
+            argv.push("--inhibit-cache".to_string());
+        }
         if !lib_path.is_empty() {
             argv.push("--library-path".to_string());
             argv.push(lib_path);

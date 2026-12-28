@@ -58,7 +58,17 @@ class WaylandWindowActivity : Activity(), WaylandBridge.WindowActivityCallbacks 
         const val UI_PREFS = "lar_ui_prefs"
         const val PREF_INPUT_MODE = "input_mode"
         const val PREF_FLOATING_KB_BTN = "floating_kb_button"
+        const val PREF_DISPLAY_SCALE_PCT = "display_scale_pct"
         private const val PREF_EDGE_HANDLE_Y_FRAC = "edge_handle_y_frac"
+
+        fun computeScaledDimension(physicalPx: Int, scalePct: Int): Int {
+            if (physicalPx <= 0) return physicalPx
+            val pct = scalePct.coerceIn(50, 100)
+            if (pct >= 100) return physicalPx
+            val scaled = ((physicalPx.toLong() * pct) / 100L).toInt().coerceAtLeast(320)
+            // Keep dimensions even for clean YUV/GPU alignment.
+            return scaled and 1.inv()
+        }
 
         private const val AUTO_CLOSE_BAR_MS = 180L
     }
@@ -83,6 +93,7 @@ class WaylandWindowActivity : Activity(), WaylandBridge.WindowActivityCallbacks 
 
     private var inputMode: InputMode = InputMode.TOUCH
     private var showFloatingKbButton = false
+    private var displayScalePct = 100
     private var barOpen = false
     private var keyboardOpen = false
     private var topInsetPx = 0
@@ -132,6 +143,7 @@ class WaylandWindowActivity : Activity(), WaylandBridge.WindowActivityCallbacks 
         val extraMode = intent.getStringExtra(EXTRA_INPUT_MODE)
         inputMode = InputMode.fromCli(extraMode ?: prefs.getString(PREF_INPUT_MODE, InputMode.TOUCH.cliValue))
         showFloatingKbButton = prefs.getBoolean(PREF_FLOATING_KB_BTN, false)
+        displayScalePct = prefs.getInt(PREF_DISPLAY_SCALE_PCT, 100).coerceIn(50, 100)
         edgeHandleYFrac = prefs.getFloat(PREF_EDGE_HANDLE_Y_FRAC, 0.34f).coerceIn(0.14f, 0.80f)
 
         window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
@@ -152,6 +164,7 @@ class WaylandWindowActivity : Activity(), WaylandBridge.WindowActivityCallbacks 
             context = this,
             windowId = windowId,
             getInputMode = { inputMode },
+            getDisplayScalePct = { displayScalePct },
             cursorOverlay = cursorOverlay,
             consumeStickyMods = { consumeStickyMods() },
             onSurfaceTouchDown = {
@@ -703,6 +716,11 @@ class WaylandWindowActivity : Activity(), WaylandBridge.WindowActivityCallbacks 
             cursorOverlay.setCursorVisible(false)
         }
         showFloatingKbButton = prefs.getBoolean(PREF_FLOATING_KB_BTN, false)
+        val savedScale = prefs.getInt(PREF_DISPLAY_SCALE_PCT, 100).coerceIn(50, 100)
+        if (savedScale != displayScalePct) {
+            displayScalePct = savedScale
+            surfaceView.applyDisplayScale()
+        }
         updateOverlayVisibility()
         if (!vsyncActive) {
             vsyncActive = true
@@ -916,6 +934,7 @@ private class WaylandSurfaceView(
     context: Context,
     private val windowId: Long,
     private val getInputMode: () -> InputMode,
+    private val getDisplayScalePct: () -> Int,
     private val cursorOverlay: CursorOverlayView,
     private val consumeStickyMods: () -> Int,
     private val onSurfaceTouchDown: () -> Unit
@@ -923,6 +942,46 @@ private class WaylandSurfaceView(
 
     private val handler = Handler(Looper.getMainLooper())
     private var surfaceAttached = false
+    private var physicalW = 0
+    private var physicalH = 0
+    private var logicalW = 0
+    private var logicalH = 0
+
+    private fun toLogicalX(px: Float): Float =
+        if (physicalW > 0 && logicalW > 0 && logicalW != physicalW) px * logicalW.toFloat() / physicalW.toFloat() else px
+
+    private fun toLogicalY(py: Float): Float =
+        if (physicalH > 0 && logicalH > 0 && logicalH != physicalH) py * logicalH.toFloat() / physicalH.toFloat() else py
+
+    private fun sendScaledPointer(
+        action: Int,
+        x: Float,
+        y: Float,
+        button: Int = 0,
+        scrollDx: Float = 0f,
+        scrollDy: Float = 0f
+    ) {
+        WaylandBridge.sendPointer(windowId, action, toLogicalX(x), toLogicalY(y), button, scrollDx, scrollDy)
+    }
+
+    private fun sendScaledTouch(action: Int, pointerId: Int, x: Float, y: Float) {
+        WaylandBridge.sendTouch(windowId, action, pointerId, toLogicalX(x), toLogicalY(y))
+    }
+
+    fun applyDisplayScale() {
+        if (!surfaceAttached || physicalW <= 0 || physicalH <= 0) return
+        val pct = getDisplayScalePct()
+        val newW = WaylandWindowActivity.computeScaledDimension(physicalW, pct)
+        val newH = WaylandWindowActivity.computeScaledDimension(physicalH, pct)
+        if (newW != logicalW || newH != logicalH) {
+            logicalW = newW
+            logicalH = newH
+            WaylandBridge.resizeWindow(windowId, logicalW, logicalH)
+            if (getInputMode() == InputMode.TRACKPAD) {
+                syncCursorToWayland()
+            }
+        }
+    }
 
     // Native laptop-style trackpad pointer state (velocity acceleration + 0.5s hold-drag + two-finger gestures)
     private var cursorX = 360f
@@ -950,8 +1009,7 @@ private class WaylandSurfaceView(
         ) {
             dragButtonHeld = true
             performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-            WaylandBridge.sendPointer(
-                windowId,
+            sendScaledPointer(
                 WaylandBridge.POINTER_BUTTON_DOWN,
                 cursorX,
                 cursorY,
@@ -987,13 +1045,18 @@ private class WaylandSurfaceView(
     override fun surfaceCreated(holder: SurfaceHolder) {
         applySurfaceFrameRate(holder.surface)
         val rect = holder.surfaceFrame
-        if (!cursorInitialized && rect.width() > 0 && rect.height() > 0) {
-            cursorX = rect.width() * 0.5f
-            cursorY = rect.height() * 0.4f
+        physicalW = rect.width()
+        physicalH = rect.height()
+        val pct = getDisplayScalePct()
+        logicalW = WaylandWindowActivity.computeScaledDimension(physicalW, pct)
+        logicalH = WaylandWindowActivity.computeScaledDimension(physicalH, pct)
+        if (!cursorInitialized && physicalW > 0 && physicalH > 0) {
+            cursorX = physicalW * 0.5f
+            cursorY = physicalH * 0.4f
             cursorInitialized = true
             cursorOverlay.updatePosition(cursorX, cursorY, false)
         }
-        WaylandBridge.attachSurface(windowId, holder.surface, rect.width(), rect.height())
+        WaylandBridge.attachSurface(windowId, holder.surface, logicalW, logicalH)
         surfaceAttached = true
         if (getInputMode() == InputMode.TRACKPAD) {
             syncCursorToWayland()
@@ -1001,6 +1064,11 @@ private class WaylandSurfaceView(
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        physicalW = width
+        physicalH = height
+        val pct = getDisplayScalePct()
+        logicalW = WaylandWindowActivity.computeScaledDimension(width, pct)
+        logicalH = WaylandWindowActivity.computeScaledDimension(height, pct)
         if (!cursorInitialized && width > 0 && height > 0) {
             cursorX = width * 0.5f
             cursorY = height * 0.4f
@@ -1012,10 +1080,10 @@ private class WaylandSurfaceView(
         cursorOverlay.updatePosition(cursorX, cursorY, dragButtonHeld)
         if (!surfaceAttached) {
             applySurfaceFrameRate(holder.surface)
-            WaylandBridge.attachSurface(windowId, holder.surface, width, height)
+            WaylandBridge.attachSurface(windowId, holder.surface, logicalW, logicalH)
             surfaceAttached = true
         }
-        WaylandBridge.resizeWindow(windowId, width, height)
+        WaylandBridge.resizeWindow(windowId, logicalW, logicalH)
         if (getInputMode() == InputMode.TRACKPAD) {
             syncCursorToWayland()
         }
@@ -1029,19 +1097,17 @@ private class WaylandSurfaceView(
 
     fun syncCursorToWayland() {
         cursorOverlay.updatePosition(cursorX, cursorY, dragButtonHeld)
-        WaylandBridge.sendPointer(windowId, WaylandBridge.POINTER_MOVE, cursorX, cursorY)
+        sendScaledPointer(WaylandBridge.POINTER_MOVE, cursorX, cursorY)
     }
 
     fun emitTrackpadRightClick() {
-        WaylandBridge.sendPointer(
-            windowId,
+        sendScaledPointer(
             WaylandBridge.POINTER_BUTTON_DOWN,
             cursorX,
             cursorY,
             button = WaylandBridge.BTN_RIGHT
         )
-        WaylandBridge.sendPointer(
-            windowId,
+        sendScaledPointer(
             WaylandBridge.POINTER_BUTTON_UP,
             cursorX,
             cursorY,
@@ -1065,7 +1131,7 @@ private class WaylandSurfaceView(
                 MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> {
                     cursorOverlay.setCursorVisible(true)
                     cursorOverlay.updatePosition(cursorX, cursorY, false)
-                    WaylandBridge.sendPointer(windowId, WaylandBridge.POINTER_MOVE, cursorX, cursorY)
+                    sendScaledPointer(WaylandBridge.POINTER_MOVE, cursorX, cursorY)
                     return true
                 }
                 MotionEvent.ACTION_HOVER_EXIT -> {
@@ -1078,13 +1144,13 @@ private class WaylandSurfaceView(
                     cursorOverlay.setCursorVisible(true)
                     cursorOverlay.updatePosition(cursorX, cursorY, true)
                     val btn = mapAndroidPointerButton(event.actionButton)
-                    WaylandBridge.sendPointer(windowId, WaylandBridge.POINTER_BUTTON_DOWN, cursorX, cursorY, button = btn)
+                    sendScaledPointer(WaylandBridge.POINTER_BUTTON_DOWN, cursorX, cursorY, button = btn)
                     return true
                 }
                 MotionEvent.ACTION_BUTTON_RELEASE -> {
                     cursorOverlay.updatePosition(cursorX, cursorY, false)
                     val btn = mapAndroidPointerButton(event.actionButton)
-                    WaylandBridge.sendPointer(windowId, WaylandBridge.POINTER_BUTTON_UP, cursorX, cursorY, button = btn)
+                    sendScaledPointer(WaylandBridge.POINTER_BUTTON_UP, cursorX, cursorY, button = btn)
                     if (!isMouse && getInputMode() != InputMode.TRACKPAD) {
                         cursorOverlay.setCursorVisible(false)
                     }
@@ -1093,8 +1159,7 @@ private class WaylandSurfaceView(
                 MotionEvent.ACTION_SCROLL -> {
                     val v = -event.getAxisValue(MotionEvent.AXIS_VSCROLL) * 28f
                     val h = event.getAxisValue(MotionEvent.AXIS_HSCROLL) * 28f
-                    WaylandBridge.sendPointer(
-                        windowId,
+                    sendScaledPointer(
                         WaylandBridge.POINTER_SCROLL,
                         cursorX,
                         cursorY,
@@ -1135,8 +1200,7 @@ private class WaylandSurfaceView(
                     else -> WaylandBridge.BTN_LEFT
                 }
                 cursorOverlay.updatePosition(cursorX, cursorY, true)
-                WaylandBridge.sendPointer(
-                    windowId,
+                sendScaledPointer(
                     WaylandBridge.POINTER_BUTTON_DOWN,
                     cursorX,
                     cursorY,
@@ -1145,7 +1209,7 @@ private class WaylandSurfaceView(
             }
             MotionEvent.ACTION_MOVE -> {
                 cursorOverlay.updatePosition(cursorX, cursorY, true)
-                WaylandBridge.sendPointer(windowId, WaylandBridge.POINTER_MOVE, cursorX, cursorY)
+                sendScaledPointer(WaylandBridge.POINTER_MOVE, cursorX, cursorY)
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 val keepCursor = hardwarePointerIsMouse || getInputMode() == InputMode.TRACKPAD
@@ -1155,8 +1219,7 @@ private class WaylandSurfaceView(
                 if (!keepCursor) {
                     cursorOverlay.setCursorVisible(false)
                 }
-                WaylandBridge.sendPointer(
-                    windowId,
+                sendScaledPointer(
                     WaylandBridge.POINTER_BUTTON_UP,
                     cursorX,
                     cursorY,
@@ -1211,8 +1274,7 @@ private class WaylandSurfaceView(
 
                 if (now - lastTapUpMs < 240L) {
                     dragButtonHeld = true
-                    WaylandBridge.sendPointer(
-                        windowId,
+                    sendScaledPointer(
                         WaylandBridge.POINTER_BUTTON_DOWN,
                         cursorX,
                         cursorY,
@@ -1244,8 +1306,7 @@ private class WaylandSurfaceView(
                     movedDistance += step
                     if (step > 1.2f) {
                         scrollMoved = true
-                        WaylandBridge.sendPointer(
-                            windowId,
+                        sendScaledPointer(
                             WaylandBridge.POINTER_SCROLL,
                             cursorX,
                             cursorY,
@@ -1278,8 +1339,7 @@ private class WaylandSurfaceView(
                     cursorX = (cursorX + dx * gain).coerceIn(0f, (w - 1f).coerceAtLeast(0f))
                     cursorY = (cursorY + dy * gain).coerceIn(0f, (h - 1f).coerceAtLeast(0f))
                     cursorOverlay.updatePosition(cursorX, cursorY, dragButtonHeld)
-                    WaylandBridge.sendPointer(
-                        windowId,
+                    sendScaledPointer(
                         WaylandBridge.POINTER_MOVE,
                         cursorX,
                         cursorY
@@ -1300,8 +1360,7 @@ private class WaylandSurfaceView(
                 val elapsed = now - downTimeMs
                 if (dragButtonHeld) {
                     dragButtonHeld = false
-                    WaylandBridge.sendPointer(
-                        windowId,
+                    sendScaledPointer(
                         WaylandBridge.POINTER_BUTTON_UP,
                         cursorX,
                         cursorY,
@@ -1317,16 +1376,14 @@ private class WaylandSurfaceView(
                     val btn = if (maxPointers >= 2) WaylandBridge.BTN_RIGHT else WaylandBridge.BTN_LEFT
                     val clickX = cursorX
                     val clickY = cursorY
-                    WaylandBridge.sendPointer(
-                        windowId,
+                    sendScaledPointer(
                         WaylandBridge.POINTER_BUTTON_DOWN,
                         clickX,
                         clickY,
                         button = btn
                     )
                     handler.postDelayed({
-                        WaylandBridge.sendPointer(
-                            windowId,
+                        sendScaledPointer(
                             WaylandBridge.POINTER_BUTTON_UP,
                             clickX,
                             clickY,
@@ -1349,8 +1406,7 @@ private class WaylandSurfaceView(
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                 val idx = event.actionIndex
-                WaylandBridge.sendTouch(
-                    windowId,
+                sendScaledTouch(
                     WaylandBridge.TOUCH_DOWN,
                     event.getPointerId(idx),
                     event.getX(idx),
@@ -1359,8 +1415,7 @@ private class WaylandSurfaceView(
             }
             MotionEvent.ACTION_MOVE -> {
                 for (idx in 0 until event.pointerCount) {
-                    WaylandBridge.sendTouch(
-                        windowId,
+                    sendScaledTouch(
                         WaylandBridge.TOUCH_MOVE,
                         event.getPointerId(idx),
                         event.getX(idx),
@@ -1370,8 +1425,7 @@ private class WaylandSurfaceView(
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
                 val idx = event.actionIndex
-                WaylandBridge.sendTouch(
-                    windowId,
+                sendScaledTouch(
                     WaylandBridge.TOUCH_UP,
                     event.getPointerId(idx),
                     event.getX(idx),
@@ -1379,7 +1433,7 @@ private class WaylandSurfaceView(
                 )
             }
             MotionEvent.ACTION_CANCEL -> {
-                WaylandBridge.sendTouch(windowId, WaylandBridge.TOUCH_CANCEL, 0, 0f, 0f)
+                sendScaledTouch(WaylandBridge.TOUCH_CANCEL, 0, 0f, 0f)
             }
         }
         return true

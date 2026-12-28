@@ -451,6 +451,58 @@ static char *lar_get_rb_scratch(size_t need) {
     assert old_rb_free2 in s6
     s6 = s6.replace(old_rb_free2, new_rb_free2, 1)
 
+    # Cache the readback FBO across frames and avoid per-frame glGetError/glGetIntegerv sync stalls
+    old_rp = """static bool do_readpixels(struct vrend_resource *res,
+                          int idx, uint32_t level, uint32_t layer,
+                          GLint x, GLint y,
+                          GLsizei width, GLsizei height,
+                          GLenum format, GLenum type,
+                          GLsizei bufSize, void *data)
+{
+   GLuint fb_id;
+   GLint old_draw_fbo, old_read_fbo;
+   GLenum err;
+
+   glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &old_draw_fbo);
+   glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &old_read_fbo);
+   glGenFramebuffers(1, &fb_id);
+   glBindFramebuffer(GL_FRAMEBUFFER, fb_id);
+
+   vrend_fb_bind_texture(res, idx, level, layer);"""
+    new_rp = """static GLuint lar_cached_read_fbo = 0;
+
+static bool do_readpixels(struct vrend_resource *res,
+                          int idx, uint32_t level, uint32_t layer,
+                          GLint x, GLint y,
+                          GLsizei width, GLsizei height,
+                          GLenum format, GLenum type,
+                          GLsizei bufSize, void *data)
+{
+   GLuint fb_id;
+   GLint old_draw_fbo, old_read_fbo;
+   GLenum err = GL_NO_ERROR;
+
+   glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &old_draw_fbo);
+   glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &old_read_fbo);
+   if (!lar_cached_read_fbo)
+      glGenFramebuffers(1, &lar_cached_read_fbo);
+   fb_id = lar_cached_read_fbo;
+   glBindFramebuffer(GL_FRAMEBUFFER, fb_id);
+
+   vrend_fb_bind_texture(res, idx, level, layer);"""
+    assert old_rp in s6
+    s6 = s6.replace(old_rp, new_rp, 1)
+
+    old_rp_end = """   err = glGetError();
+   glDeleteFramebuffers(1, &fb_id);
+   glBindFramebuffer(GL_DRAW_FRAMEBUFFER, old_draw_fbo);
+   glBindFramebuffer(GL_READ_FRAMEBUFFER, old_read_fbo);"""
+    new_rp_end = """   (void)fb_id;
+   glBindFramebuffer(GL_DRAW_FRAMEBUFFER, old_draw_fbo);
+   glBindFramebuffer(GL_READ_FRAMEBUFFER, old_read_fbo);"""
+    assert old_rp_end in s6
+    s6 = s6.replace(old_rp_end, new_rp_end, 1)
+
     open(vrend_p, "w").write(s6)
 PY
 

@@ -85,6 +85,7 @@ class MainActivity : Activity() {
     private var selectedMode: ExecutionMode = ExecutionMode.ROOTLESS
     private var selectedInputMode: InputMode = InputMode.TOUCH
     private var showFloatingKbButton: Boolean = false
+    private var displayScalePct: Int = 100
     private var selectedStorageMode: StorageShareMode = StorageShareMode.READ_ONLY
     private var turnipEnabled: Boolean = true
     private var rootStatus: RootStatus = RootStatus.UNAVAILABLE
@@ -118,6 +119,7 @@ class MainActivity : Activity() {
         uiPrefs = getSharedPreferences(WaylandWindowActivity.UI_PREFS, Context.MODE_PRIVATE)
         selectedInputMode = InputMode.fromCli(uiPrefs.getString(WaylandWindowActivity.PREF_INPUT_MODE, InputMode.TOUCH.cliValue))
         showFloatingKbButton = uiPrefs.getBoolean(WaylandWindowActivity.PREF_FLOATING_KB_BTN, false)
+        displayScalePct = uiPrefs.getInt(WaylandWindowActivity.PREF_DISPLAY_SCALE_PCT, 100).coerceIn(50, 100)
 
         // Match status and navigation bars to M3 Expressive surface
         window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
@@ -237,6 +239,7 @@ class MainActivity : Activity() {
         WaylandBridge.setForegroundActivity(this)
         selectedInputMode = InputMode.fromCli(uiPrefs.getString(WaylandWindowActivity.PREF_INPUT_MODE, selectedInputMode.cliValue))
         showFloatingKbButton = uiPrefs.getBoolean(WaylandWindowActivity.PREF_FLOATING_KB_BTN, false)
+        displayScalePct = uiPrefs.getInt(WaylandWindowActivity.PREF_DISPLAY_SCALE_PCT, 100).coerceIn(50, 100)
         refreshDeviceProfile()
         rebuildBottomNav()
         renderCurrentTab()
@@ -1158,6 +1161,43 @@ class MainActivity : Activity() {
 
         hwCard.addView(m3.makeDivider(this))
 
+        // Render Scale / Performance Mode row
+        val dmScale = resources.displayMetrics
+        val scaledW = WaylandWindowActivity.computeScaledDimension(dmScale.widthPixels, displayScalePct)
+        val scaledH = WaylandWindowActivity.computeScaledDimension(dmScale.heightPixels, displayScalePct)
+        hwCard.addView(TextView(this).apply {
+            text = "Render Scale (${scaledW}×${scaledH})"
+            textSize = 14.5f
+            setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
+            setTextColor(m3.onSurface)
+        })
+        hwCard.addView(TextView(this).apply {
+            text = "Lower scale cuts GPU fill-rate & readback up to 2.8× for higher 3D/WebGL FPS."
+            textSize = 12f
+            setTextColor(m3.onSurfaceVariant)
+            setPadding(0, m3.dp(2), 0, m3.dp(8))
+        })
+        hwCard.addView(
+            m3.makeSegmentedToggle(
+                this,
+                listOf(
+                    "Native 100%" to (displayScalePct == 100),
+                    "Balanced 75%" to (displayScalePct == 75),
+                    "Fast 60%" to (displayScalePct == 60)
+                )
+            ) { idx ->
+                displayScalePct = when (idx) {
+                    1 -> 75
+                    2 -> 60
+                    else -> 100
+                }
+                uiPrefs.edit().putInt(WaylandWindowActivity.PREF_DISPLAY_SCALE_PCT, displayScalePct).apply()
+                renderCurrentTab()
+            }
+        )
+
+        hwCard.addView(m3.makeDivider(this))
+
         // Android Storage row
         val storTitle = TextView(this).apply {
             text = "Android Shared Storage (/mnt/android)"
@@ -1583,6 +1623,8 @@ class MainActivity : Activity() {
             return
         }
         val dm = resources.displayMetrics
+        val w = WaylandWindowActivity.computeScaledDimension(dm.widthPixels, displayScalePct)
+        val h = WaylandWindowActivity.computeScaledDimension(dm.heightPixels, displayScalePct)
         appendLog("Launching [${inputModeOverride.label}]: ${command.joinToString(" ")}")
         LinuxSessionService.launchApp(
             context = this,
@@ -1590,8 +1632,8 @@ class MainActivity : Activity() {
             inputMode = inputModeOverride,
             rootfs = rootfs,
             command = command,
-            screenWidth = dm.widthPixels,
-            screenHeight = dm.heightPixels,
+            screenWidth = w,
+            screenHeight = h,
             label = label,
             storageShare = selectedStorageMode,
             enableTurnip = turnipEnabled
