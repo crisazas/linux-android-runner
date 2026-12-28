@@ -400,7 +400,9 @@ class RuntimeLauncher(private val context: Context) {
                 args += listOf("--env", "LIBVA_DRIVERS_PATH=$guestRunDir")
                 args += listOf("--env", "LAR_VPU_SOCKET=$guestRunDir/vpu-codec")
             }
-            if (gpuBackend == ActiveGpuBackend.TURNIP_ZINK && zinkWsiStaged && isGlibc) {
+            if ((gpuBackend == ActiveGpuBackend.TURNIP_ZINK || gpuBackend == ActiveGpuBackend.VIRGL_GLES) &&
+                zinkWsiStaged && isGlibc
+            ) {
                 args += listOf("--env", "LD_PRELOAD=$guestRunDir/liblar_zink_wsi.so")
             }
             for ((k, v) in DeviceProfile.universalGuestEnv(rootfs, enableTurnip, guestCommand, virglGuestSock)) {

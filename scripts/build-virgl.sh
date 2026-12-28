@@ -109,14 +109,42 @@ if "#elif defined(HAVE_EPOXY_EGL_H)" not in s2:
 # rather than disconnecting the client and triggering Mesa virpipe abort().
 vtest_p = os.path.join(root, "vtest/vtest_renderer.c")
 s3 = open(vtest_p).read()
-old_submit = """   ret = virgl_renderer_submit_cmd(cbuf, ctx->ctx_id, length_dw);
+old_submit = """   cbuf = malloc(length_dw * 4);
+   if (!cbuf) {
+      return -1;
+   }
+
+   ret = ctx->input->read(ctx->input, cbuf, length_dw * 4);
+   if (ret != (int)length_dw * 4) {
+      free(cbuf);
+      return -1;
+   }
+
+   ret = virgl_renderer_submit_cmd(cbuf, ctx->ctx_id, length_dw);
 
    free(cbuf);
    if (ret)
       return -1;"""
-new_submit = """   ret = virgl_renderer_submit_cmd(cbuf, ctx->ctx_id, length_dw);
+new_submit = """   static uint32_t *lar_cbuf = NULL;
+   static size_t lar_cbuf_cap = 0;
+   size_t need_bytes = (size_t)length_dw * 4;
+   if (need_bytes > lar_cbuf_cap) {
+      size_t next = (need_bytes + 65535u) & ~65535u;
+      uint32_t *nb = (uint32_t *)realloc(lar_cbuf, next);
+      if (!nb)
+         return -1;
+      lar_cbuf = nb;
+      lar_cbuf_cap = next;
+   }
+   cbuf = lar_cbuf;
 
-   free(cbuf);
+   ret = ctx->input->read(ctx->input, cbuf, length_dw * 4);
+   if (ret != (int)length_dw * 4) {
+      return -1;
+   }
+
+   ret = virgl_renderer_submit_cmd(cbuf, ctx->ctx_id, length_dw);
+
    if (ret) {
       /* Command packet was fully framed and consumed; keep the vtest socket alive. */
       vtest_create_implicit_fence(&renderer);
@@ -150,10 +178,59 @@ new_acc = """      int new_fd = accept(server.socket, NULL, NULL);
       }"""
 if old_acc in s4 and "SO_SNDBUF" not in s4:
     s4 = s4.replace(old_acc, new_acc, 1)
+# Drain immediately ready commands in a tight batch instead of bouncing back through
+# select() + vtest_poll_context() on every single 8-byte header.
+old_disp_loop = """      ret = vtest_client_dispatch_commands(client);
+      if (ret) {"""
+new_disp_loop = """      for (int lar_batch = 0; lar_batch < 32; lar_batch++) {
+         ret = vtest_client_dispatch_commands(client);
+         if (ret)
+            break;
+         struct pollfd pfd = { .fd = client->in_fd, .events = POLLIN };
+         if (poll(&pfd, 1, 0) <= 0 || !(pfd.revents & POLLIN))
+            break;
+      }
+      if (ret) {"""
+if old_disp_loop in s4 and "lar_batch" not in s4:
+    if "#include <poll.h>" not in s4:
+        s4 = "#include <poll.h>\n" + s4
+    s4 = s4.replace(old_disp_loop, new_disp_loop, 1)
 open(vserv_p, "w").write(s4)
 
-# Coalesce vtest_resource_busy_wait reply header + payload into a single write syscall.
+# Pipeline vtest_resource_busy_wait (allow up to 4 in-flight GPU batches instead of
+# draining Mali-G68 to idle ~200x/sec) and coalesce reply into a single write syscall.
 s3 = open(vtest_p).read()
+old_bw_loop = """   do {
+      busy = renderer.implicit_fence_completed !=
+             renderer.implicit_fence_submitted;
+      if (!busy || !(flags & VCMD_BUSY_WAIT_FLAG_WAIT))
+         break;
+
+      /* TODO this is bad when there are multiple clients */
+      fd = virgl_renderer_get_poll_fd();
+      if (fd != -1) {
+         vtest_wait_for_fd_read(fd);
+      }
+      virgl_renderer_poll();
+   } while (true);"""
+new_bw_loop = """   /* All vtest TRANSFER_PUT2/GET2/SUBMIT_CMD copy out of/into res->iov synchronously
+    * before returning, so res->iov is immediately coherent for guest reuse. Only throttle
+    * when >4 GPU batches are in flight so Mali-G68 stays pipelined instead of stalling. */
+   do {
+      uint32_t in_flight = renderer.implicit_fence_submitted - renderer.implicit_fence_completed;
+      busy = (in_flight > 4);
+      if (!busy || !(flags & VCMD_BUSY_WAIT_FLAG_WAIT))
+         break;
+
+      fd = virgl_renderer_get_poll_fd();
+      if (fd != -1) {
+         vtest_wait_for_fd_read(fd);
+      }
+      virgl_renderer_poll();
+   } while (true);"""
+if old_bw_loop in s3:
+    s3 = s3.replace(old_bw_loop, new_bw_loop, 1)
+open(vtest_p, "w").write(s3)
 old_bw = """   hdr_buf[VTEST_CMD_LEN] = 1;
    hdr_buf[VTEST_CMD_ID] = VCMD_RESOURCE_BUSY_WAIT;
    reply_buf[0] = busy ? 1 : 0;
@@ -999,9 +1076,15 @@ static bool vrend_lar_ahb_zero_copy_transfer(struct vrend_resource *res,
                                              const struct vrend_transfer_info *info) {
    if (!res->lar_ahb || !res->lar_ahb_id || !iov || num_iovs < 1 || !info || !info->box)
       return false;
-   if (info->level != 0 || info->box->x != 0 || info->box->y != 0 ||
-       info->box->width != (int)res->base.width0 ||
-       info->box->height != (int)res->base.height0)
+   if (info->level != 0 || info->box->x != 0)
+      return false;
+   bool is_full_rect = (info->box->y == 0 &&
+                        info->box->width == (int)res->base.width0 &&
+                        info->box->height == (int)res->base.height0);
+   bool is_tiny_token_rect = (info->box->y == 0 &&
+                              info->box->width == 8 &&
+                              info->box->height == 1);
+   if (!is_full_rect && !is_tiny_token_rect)
       return false;
    if (info->offset + sizeof(lar_ahb_shm_magic_t) > iov[0].iov_len)
       return false;

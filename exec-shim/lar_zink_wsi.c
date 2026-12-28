@@ -848,13 +848,38 @@ static EGLBoolean swap_impl(
     }
     lookup_wl_display(dpy, &swap_interval);
 
-    /* Detect Zink once per surface while GL context is current. */
+    /* Detect Zink (1) or VirGL (2) once per surface while GL context is current. */
     if (s->is_zink < 0 && ensure_gl_syms()) {
         const char *renderer = (const char *)real_glGetString(GL_RENDERER);
         if (renderer) {
-            s->is_zink = (strstr(renderer, "zink") != NULL || strstr(renderer, "Zink") != NULL) ? 1 : 0;
-            wsi_log("detected renderer='%s' is_zink=%d surf=%p", renderer, s->is_zink, surf);
+            if (strstr(renderer, "zink") != NULL || strstr(renderer, "Zink") != NULL) {
+                s->is_zink = 1;
+            } else if (strstr(renderer, "virgl") != NULL || strstr(renderer, "VirGL") != NULL) {
+                s->is_zink = 2;
+            } else {
+                s->is_zink = 0;
+            }
+            wsi_log("detected renderer='%s' mode=%d surf=%p", renderer, s->is_zink, surf);
         }
+    }
+    if (s->is_zink == 2) {
+        /* VirGL zero-copy AHB fast path: pass an 8x1 top-left damage rect (32 bytes = exact
+         * LARZ/AHB1 header) so Mesa drisw copies 32 bytes instead of 10.8 MB into wl_shm. */
+        EGLint cur_w = win_w, cur_h = win_h;
+        if (real_eglQuerySurface) {
+            real_eglQuerySurface(dpy, surf, EGL_WIDTH, &cur_w);
+            real_eglQuerySurface(dpy, surf, EGL_HEIGHT, &cur_h);
+        }
+        pfn_eglSwapBuffersWithDamage dmg_fn =
+            fallback_dmg ? fallback_dmg :
+            (real_eglSwapBuffersWithDamageKHR ? real_eglSwapBuffersWithDamageKHR
+                                              : real_eglSwapBuffersWithDamageEXT);
+        pthread_mutex_unlock(&g_lock);
+        if (dmg_fn && cur_w >= 64 && cur_h >= 64) {
+            EGLint tiny_rect[4] = { 0, cur_h - 1, 8, 1 };
+            return dmg_fn(dpy, surf, tiny_rect, 1);
+        }
+        return fallback_dmg ? fallback_dmg(dpy, surf, rects, n_rects) : real_eglSwapBuffers(dpy, surf);
     }
     if (s->is_zink != 1) {
         pthread_mutex_unlock(&g_lock);
@@ -1263,7 +1288,7 @@ EGLBoolean eglSetDamageRegionKHR(
     pthread_mutex_lock(&g_lock);
     int is_tracked_zink = 0;
     for (int i = 0; i < MAX_SURFACES; i++) {
-        if (g_surfaces[i].egl_surf == surface && g_surfaces[i].is_zink != 0) {
+        if (g_surfaces[i].egl_surf == surface && g_surfaces[i].is_zink == 1) {
             is_tracked_zink = 1;
             break;
         }
