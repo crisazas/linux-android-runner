@@ -23,7 +23,7 @@ See [docs/SPEC.md](docs/SPEC.md) for lower-level system design notes.
   - **Audio:** Low-latency **AAudio** (`libaaudio.so`) output bridge with PulseAudio (`module-pipe-sink`) & ALSA support.
 - **Zero-Config Material 3 Expressive Android App (`android-app/`):**
   - One-tap Debian Testing ARM64 rootfs bootstrapper and curated App Store (`Firefox ESR`, `GIMP`, `mpv`, `Foot`, Mesa GPU tools, etc.).
-  - Adaptive phone & tablet UI with **Direct Touch** and **Trackpad** input modes, collapsible edge handle / top pull-down toolbar, floating keyboard toggle, dynamic **Render Scale (`100%` / `75%` / `60%`)**, **Android Shared Storage (`/mnt/android`)**, active process manager (**Running** tab), and a diagnostic **GPU Backend Selector** (`Auto` / `Turnip` / `Native GLES` / `CPU`).
+  - Adaptive phone & tablet UI with **Direct Touch** and **Trackpad** input modes, collapsible edge handle / top pull-down toolbar, floating keyboard toggle, dynamic **Render Scale (`100%` / `75%` / `60%`)**, **Android Shared Storage (`/mnt/android`)**, active process manager (**Running** tab), a diagnostic **GPU Backend Selector** (`Auto` / `Turnip` / `Native GLES` / `CPU`), and optional **Android Launcher integration** (expose installed Linux apps in Android's App Drawer & quick shortcuts, plus one-tap Home Screen pinning for any `apt` app with its real `.desktop` icon).
   - `LinuxSessionService` foreground service to protect active Linux sessions from Android's Phantom Process Killer.
 
 ---

@@ -23,6 +23,229 @@
             </intent-filter>
         </activity>
 
+        <!-- Translucent trampoline Activity for Android App Drawer aliases & Home Screen shortcuts -->
+        <activity
+            android:name=".LinuxAppLauncherActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar">
+            <intent-filter>
+                <action android:name="com.lar.runner.action.LAUNCH_LINUX_APP" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
+        <!-- Optional Android App Drawer entries (disabled by default; toggled dynamically when installed & enabled) -->
+        <activity-alias
+            android:name=".launcher.FirefoxAlias"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@drawable/ic_linux_firefox"
+            android:label="Firefox"
+            android:targetActivity=".LinuxAppLauncherActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".launcher.FootAlias"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@drawable/ic_linux_terminal"
+            android:label="Foot Terminal"
+            android:targetActivity=".LinuxAppLauncherActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".launcher.GimpAlias"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@drawable/ic_linux_gimp"
+            android:label="GIMP"
+            android:targetActivity=".LinuxAppLauncherActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".launcher.MpvAlias"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@drawable/ic_linux_mpv"
+            android:label="mpv"
+            android:targetActivity=".LinuxAppLauncherActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".launcher.Gtk4DemoAlias"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@drawable/ic_linux_desktop"
+            android:label="GTK4 Demo"
+            android:targetActivity=".LinuxAppLauncherActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".launcher.NeovimAlias"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@drawable/ic_linux_code"
+            android:label="Neovim"
+            android:targetActivity=".LinuxAppLauncherActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".launcher.HtopAlias"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@drawable/ic_linux_terminal"
+            android:label="htop"
+            android:targetActivity=".LinuxAppLauncherActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".launcher.LibreOfficeAlias"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@drawable/ic_linux_office"
+            android:label="LibreOffice"
+            android:targetActivity=".LinuxAppLauncherActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".launcher.InkscapeAlias"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@drawable/ic_linux_gimp"
+            android:label="Inkscape"
+            android:targetActivity=".LinuxAppLauncherActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".launcher.BlenderAlias"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@drawable/ic_linux_blender"
+            android:label="Blender"
+            android:targetActivity=".LinuxAppLauncherActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".launcher.VsCodeAlias"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@drawable/ic_linux_code"
+            android:label="VS Code"
+            android:targetActivity=".LinuxAppLauncherActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".launcher.VlcAlias"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@drawable/ic_linux_mpv"
+            android:label="VLC"
+            android:targetActivity=".LinuxAppLauncherActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".launcher.ChromiumAlias"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@drawable/ic_linux_chromium"
+            android:label="Chromium"
+            android:targetActivity=".LinuxAppLauncherActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".launcher.KritaAlias"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@drawable/ic_linux_gimp"
+            android:label="Krita"
+            android:targetActivity=".LinuxAppLauncherActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".launcher.AudacityAlias"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@drawable/ic_linux_mpv"
+            android:label="Audacity"
+            android:targetActivity=".LinuxAppLauncherActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".launcher.ThunarAlias"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@drawable/ic_linux_files"
+            android:label="Files (Thunar)"
+            android:targetActivity=".LinuxAppLauncherActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
         <activity
             android:name=".WaylandWindowActivity"
             android:autoRemoveFromRecents="true"

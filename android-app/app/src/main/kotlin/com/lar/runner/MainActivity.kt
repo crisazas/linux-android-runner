@@ -24,6 +24,8 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
+import com.lar.runner.launcher.LauncherShortcutManager
 import com.lar.runner.rootfs.AppCatalog
 import com.lar.runner.rootfs.CatalogApp
 import com.lar.runner.rootfs.DesktopEntryParser
@@ -89,6 +91,7 @@ class MainActivity : Activity() {
     private var displayScalePct: Int = 100
     private var selectedStorageMode: StorageShareMode = StorageShareMode.READ_ONLY
     private var turnipEnabled: Boolean = true
+    private var showInAndroidLauncher: Boolean = false
     private var gpuBackendOverride: GpuBackendOverride = GpuBackendOverride.AUTO
     private var rootStatus: RootStatus = RootStatus.UNAVAILABLE
     private var deviceProfile: DeviceProfile? = null
@@ -123,6 +126,9 @@ class MainActivity : Activity() {
         showFloatingKbButton = uiPrefs.getBoolean(WaylandWindowActivity.PREF_FLOATING_KB_BTN, false)
         displayScalePct = uiPrefs.getInt(WaylandWindowActivity.PREF_DISPLAY_SCALE_PCT, 100).coerceIn(50, 100)
         gpuBackendOverride = GpuBackendOverride.fromPref(uiPrefs.getString(GpuBackendOverride.PREF_KEY, null))
+        selectedStorageMode = StorageShareMode.fromCli(uiPrefs.getString(LauncherShortcutManager.PREF_STORAGE_MODE, StorageShareMode.READ_ONLY.cliValue))
+        turnipEnabled = uiPrefs.getBoolean(LauncherShortcutManager.PREF_TURNIP_ENABLED, true)
+        showInAndroidLauncher = LauncherShortcutManager.isDrawerIntegrationEnabled(this)
 
         // Match status and navigation bars to M3 Expressive surface
         window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
@@ -130,9 +136,13 @@ class MainActivity : Activity() {
         window.navigationBarColor = m3.surfaceContainerLow
 
         // Smart default: if Root rootfs is already installed and root is present, select Root.
-        if (rootfsManager.isInstalled(ExecutionMode.ROOT) && launcher.isRootAvailable()) {
+        val savedMode = uiPrefs.getString(LauncherShortcutManager.PREF_EXEC_MODE, null)
+        if (savedMode == ExecutionMode.ROOT.cliValue && rootfsManager.isInstalled(ExecutionMode.ROOT) && launcher.isRootAvailable()) {
+            selectedMode = ExecutionMode.ROOT
+        } else if (savedMode == null && rootfsManager.isInstalled(ExecutionMode.ROOT) && launcher.isRootAvailable()) {
             selectedMode = ExecutionMode.ROOT
         }
+        persistLauncherRuntimePrefs()
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -244,6 +254,8 @@ class MainActivity : Activity() {
         showFloatingKbButton = uiPrefs.getBoolean(WaylandWindowActivity.PREF_FLOATING_KB_BTN, false)
         displayScalePct = uiPrefs.getInt(WaylandWindowActivity.PREF_DISPLAY_SCALE_PCT, 100).coerceIn(50, 100)
         gpuBackendOverride = GpuBackendOverride.fromPref(uiPrefs.getString(GpuBackendOverride.PREF_KEY, null))
+        showInAndroidLauncher = LauncherShortcutManager.isDrawerIntegrationEnabled(this)
+        syncAndroidLauncherInBackground()
         refreshDeviceProfile()
         rebuildBottomNav()
         renderCurrentTab()
@@ -555,6 +567,10 @@ class MainActivity : Activity() {
             background = m3.rippleShape(m3.surfaceContainer, 28f)
             setPadding(m3.dp(16), m3.dp(18), m3.dp(16), m3.dp(14))
             setOnClickListener { launchDesktopCommand(app.execArgs, rootfs, app.name, selectedInputMode) }
+            setOnLongClickListener {
+                showAppTileMenu(app, rootfs)
+                true
+            }
         }
 
         val topRow = LinearLayout(this).apply {
@@ -577,6 +593,19 @@ class MainActivity : Activity() {
             }
         }
         topRow.addView(iconView, LinearLayout.LayoutParams(m3.dp(50), m3.dp(50)))
+        topRow.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        if (LauncherShortcutManager.isPinShortcutSupported(this)) {
+            val pinBtn = TextView(this).apply {
+                text = "↗"
+                textSize = 14f
+                gravity = Gravity.CENTER
+                contentDescription = "Add ${app.name} to Home Screen"
+                setTextColor(m3.onSurfaceVariant)
+                background = m3.rippleShape(m3.surfaceContainerHigh, 999f)
+                setOnClickListener { pinAppShortcut(app, rootfs) }
+            }
+            topRow.addView(pinBtn, LinearLayout.LayoutParams(m3.dp(32), m3.dp(32)))
+        }
         tile.addView(topRow)
 
         val nameTv = TextView(this).apply {
@@ -1099,6 +1128,8 @@ class MainActivity : Activity() {
                     )
                 ) { idx ->
                     selectedMode = if (idx == 0) ExecutionMode.ROOTLESS else ExecutionMode.ROOT
+                    persistLauncherRuntimePrefs()
+                    syncAndroidLauncherInBackground()
                     renderCurrentTab()
                 }
             )
@@ -1166,6 +1197,7 @@ class MainActivity : Activity() {
                 textSp = 12f
             ) {
                 turnipEnabled = !turnipEnabled
+                persistLauncherRuntimePrefs()
                 renderCurrentTab()
             }
         } else {
@@ -1261,10 +1293,12 @@ class MainActivity : Activity() {
                 when (idx) {
                     0 -> {
                         selectedStorageMode = StorageShareMode.OFF
+                        persistLauncherRuntimePrefs()
                         renderCurrentTab()
                     }
                     1 -> {
                         selectedStorageMode = StorageShareMode.READ_ONLY
+                        persistLauncherRuntimePrefs()
                         renderCurrentTab()
                     }
                     2 -> confirmEnableRwStorage()
@@ -1307,6 +1341,49 @@ class MainActivity : Activity() {
         kbRow.addView(kbCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         kbRow.addView(kbToggle)
         hwCard.addView(kbRow)
+
+        hwCard.addView(m3.makeDivider(this))
+
+        // Optional Android App Drawer & Shortcuts integration
+        val launcherRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val launcherCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val installedKnownCount = LauncherShortcutManager.countSupportedInstalled(rootfs)
+        launcherCol.addView(TextView(this).apply {
+            text = "Show Linux Apps in Android Launcher"
+            textSize = 14.5f
+            setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
+            setTextColor(m3.onSurface)
+        })
+        launcherCol.addView(TextView(this).apply {
+            text = if (showInAndroidLauncher) {
+                "Active · $installedKnownCount app(s) exposed in Android App Drawer & quick shortcuts. Tap ↗ on any app tile to pin custom apps to Home Screen."
+            } else {
+                "Off · Enable to expose installed Linux apps in Android's App Drawer (you can also pin any app to Home Screen via ↗ in Apps)."
+            }
+            textSize = 12f
+            setTextColor(m3.onSurfaceVariant)
+        })
+        val launcherToggle = m3.makePillButton(
+            this,
+            if (showInAndroidLauncher) "On" else "Off",
+            if (showInAndroidLauncher) m3.tertiaryContainer else m3.surfaceContainerHigh,
+            if (showInAndroidLauncher) m3.onTertiaryContainer else m3.onSurfaceVariant,
+            padH = 16,
+            padV = 9,
+            textSp = 12f
+        ) {
+            showInAndroidLauncher = !showInAndroidLauncher
+            LauncherShortcutManager.setDrawerIntegrationEnabled(this, showInAndroidLauncher)
+            persistLauncherRuntimePrefs()
+            syncAndroidLauncherInBackground(showToast = true)
+            renderCurrentTab()
+        }
+        launcherRow.addView(launcherCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        launcherRow.addView(launcherToggle)
+        hwCard.addView(launcherRow)
 
         pageContent.addView(hwCard)
 
@@ -1355,6 +1432,7 @@ class MainActivity : Activity() {
             .setMessage("Linux apps will be able to modify or delete files in your Android storage (Downloads, DCIM, Documents).")
             .setPositiveButton("Enable Read-Write") { _, _ ->
                 selectedStorageMode = StorageShareMode.READ_WRITE
+                persistLauncherRuntimePrefs()
                 renderCurrentTab()
             }
             .setNegativeButton("Cancel", null)
@@ -1471,6 +1549,7 @@ class MainActivity : Activity() {
                     installing = false
                     hideBusy()
                     currentTab = NavTab.APPS
+                    syncAndroidLauncherInBackground()
                     rebuildBottomNav()
                     renderCurrentTab()
                     if (autoLaunchFirstApp) {
@@ -1630,6 +1709,7 @@ class MainActivity : Activity() {
                 runOnUiThread {
                     installingPkgId = null
                     hideBusy()
+                    syncAndroidLauncherInBackground()
                     renderCurrentTab()
                 }
             } catch (t: Throwable) {
@@ -1638,6 +1718,7 @@ class MainActivity : Activity() {
                 runOnUiThread {
                     installingPkgId = null
                     hideBusy()
+                    syncAndroidLauncherInBackground()
                     renderCurrentTab()
                 }
             }
@@ -1703,6 +1784,61 @@ class MainActivity : Activity() {
                 appendLog("ERROR: ${t.message}")
             }
         }.start()
+    }
+
+    private fun persistLauncherRuntimePrefs() {
+        uiPrefs.edit()
+            .putString(LauncherShortcutManager.PREF_EXEC_MODE, selectedMode.cliValue)
+            .putString(LauncherShortcutManager.PREF_STORAGE_MODE, selectedStorageMode.cliValue)
+            .putBoolean(LauncherShortcutManager.PREF_TURNIP_ENABLED, turnipEnabled)
+            .apply()
+    }
+
+    private fun syncAndroidLauncherInBackground(showToast: Boolean = false) {
+        val mode = selectedMode
+        val rootfs = rootfsManager.rootfsDirFor(mode)
+        Thread {
+            val res = LauncherShortcutManager.syncLauncherIntegration(this, rootfs, mode)
+            if (showToast) {
+                runOnUiThread {
+                    val msg = if (showInAndroidLauncher) {
+                        "Android Launcher updated: ${res.enabledAliases} app(s) added to App Drawer"
+                    } else {
+                        "Linux apps hidden from Android App Drawer"
+                    }
+                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                }
+            }
+        }.start()
+    }
+
+    private fun pinAppShortcut(app: LinuxDesktopApp, rootfs: File) {
+        persistLauncherRuntimePrefs()
+        val ok = LauncherShortcutManager.pinAppToHomeScreen(this, app, rootfs, selectedMode)
+        if (!ok) {
+            Toast.makeText(this, "Your Android launcher does not support pinned shortcuts.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun showAppTileMenu(app: LinuxDesktopApp, rootfs: File) {
+        val options = mutableListOf(
+            "Launch in Touch Mode",
+            "Launch in Trackpad Mode"
+        )
+        val canPin = LauncherShortcutManager.isPinShortcutSupported(this)
+        if (canPin) {
+            options += "Add to Android Home Screen"
+        }
+        AlertDialog.Builder(this)
+            .setTitle(app.name)
+            .setItems(options.toTypedArray()) { _, which ->
+                when (which) {
+                    0 -> launchDesktopCommand(app.execArgs, rootfs, app.name, InputMode.TOUCH)
+                    1 -> launchDesktopCommand(app.execArgs, rootfs, app.name, InputMode.TRACKPAD)
+                    2 -> if (canPin) pinAppShortcut(app, rootfs)
+                }
+            }
+            .show()
     }
 
     private fun appendLog(msg: String) {
