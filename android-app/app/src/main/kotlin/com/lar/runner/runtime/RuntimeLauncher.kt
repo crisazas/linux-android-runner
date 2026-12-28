@@ -176,6 +176,7 @@ class RuntimeLauncher(private val context: Context) {
                 bin.absolutePath,
                 "--use-egl-surfaceless",
                 "--use-gles",
+                "--venus",
                 "--socket-path",
                 sock.absolutePath
             )

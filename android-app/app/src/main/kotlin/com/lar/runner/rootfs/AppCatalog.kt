@@ -95,11 +95,11 @@ object AppCatalog {
         ),
         CatalogApp(
             id = "mesa-gpu",
-            name = "Mesa Hardware GPU & WebGL",
+            name = "Mesa Hardware GPU & Vulkan",
             category = "GPU",
-            description = "Universal OpenGL ES / WebGL / VirGL drivers & VA-API diagnostics (all GPUs)",
-            debianPackages = listOf("libgl1-mesa-dri", "libegl-mesa0", "libgles2", "mesa-utils-bin", "vainfo"),
-            alpinePackages = listOf("mesa-dri-gallium", "mesa-egl", "mesa-gles"),
+            description = "Universal OpenGL ES / WebGL (VirGL) + Vulkan 1.3 (Venus) & VA-API drivers (all GPUs)",
+            debianPackages = listOf("libgl1-mesa-dri", "libegl-mesa0", "libgles2", "mesa-vulkan-drivers", "mesa-utils-bin", "vainfo"),
+            alpinePackages = listOf("mesa-dri-gallium", "mesa-egl", "mesa-gles", "mesa-vulkan-virtio"),
             checkBinaries = listOf(
                 "usr/lib/aarch64-linux-gnu/dri/swrast_dri.so",
                 "usr/lib/aarch64-linux-gnu/dri/libdril_dri.so",

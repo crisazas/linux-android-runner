@@ -1120,8 +1120,10 @@ class MainActivity : Activity() {
             setTextColor(m3.onSurface)
         })
         gpuTextCol.addView(TextView(this).apply {
+            val hasVenus = DeviceProfile.findVenusIcd(rootfs) != null
             text = when {
                 gpuBackend == ActiveGpuBackend.TURNIP_ZINK -> "Active · $gpuName (Turnip Vulkan 1.4 + Zink)"
+                gpuBackend == ActiveGpuBackend.VIRGL_GLES && hasVenus -> "Active · VirGL + Vulkan Venus ($gpuName)"
                 gpuBackend == ActiveGpuBackend.VIRGL_GLES -> "Active · VirGL Hardware GPU ($gpuName)"
                 !turnipEnabled && (hasTurnip || (hasVirgl && hasMesaDri)) -> "Paused — using CPU software renderer"
                 hasAdreno -> "Install Turnip Vulkan or Mesa GPU drivers in Store"

@@ -255,13 +255,21 @@ data class DeviceProfile(
                     }
                 }
                 ActiveGpuBackend.VIRGL_GLES -> {
-                    // Universal hardware GPU bridge: Mesa virpipe -> Android Bionic virgl_server -> native EGL/GLES3.
+                    // Universal hardware GPU bridge:
+                    // - OpenGL/GLES via Mesa virpipe -> Android EGL/GLES 3.2
+                    // - Native Vulkan 1.3 via Mesa Venus -> Android libvulkan.so + AHardwareBuffer DMA-BUF
                     env += "LIBGL_ALWAYS_SOFTWARE" to "1"
                     env += "GALLIUM_DRIVER" to "virpipe"
                     env += "VTEST_SOCKET_NAME" to virglSocketGuestPath!!
                     // Upstream Mesa virgl_vtest_winsys does not lock its Unix socket across threads;
                     // keep Mesa's background glthread disabled to prevent socket stream desync.
                     env += "MESA_GLTHREAD" to "false"
+                    val venusIcd = findVenusIcd(rootfs)
+                    if (venusIcd != null) {
+                        env += "VK_DRIVER_FILES" to venusIcd
+                        env += "VK_ICD_FILENAMES" to venusIcd
+                        env += "VN_DEBUG" to "vtest"
+                    }
                     if (isGecko) {
                         env += "MOZ_WEBRENDER" to "1"
                         env += "MOZ_ACCELERATED" to "1"
@@ -273,6 +281,17 @@ data class DeviceProfile(
                 }
             }
             return env
+        }
+
+        fun findVenusIcd(rootfs: File): String? {
+            val candidates = listOf(
+                "usr/share/vulkan/icd.d/virtio_icd.json",
+                "usr/share/vulkan/icd.d/virtio_icd.aarch64.json"
+            )
+            for (rel in candidates) {
+                if (File(rootfs, rel).isFile) return "/$rel"
+            }
+            return null
         }
 
         fun findTurnipIcd(rootfs: File): String? {
