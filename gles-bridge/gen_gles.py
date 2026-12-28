@@ -15,10 +15,23 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 GEN_DIR = os.path.join(SCRIPT_DIR, "gen")
 os.makedirs(GEN_DIR, exist_ok=True)
 
-# Locate NDK gl32.h
-ndk_candidates = sorted(glob.glob(os.path.expanduser("~/Android/Sdk/ndk/*/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/GLES3/gl32.h")))
+# Locate NDK gl32.h (supports ANDROID_NDK_HOME / ANDROID_NDK_ROOT / ANDROID_HOME / ~/Android/Sdk)
+search_roots = []
+for env_var in ("ANDROID_NDK_HOME", "ANDROID_NDK_ROOT"):
+    val = os.environ.get(env_var)
+    if val:
+        search_roots.append(os.path.join(val, "toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/GLES3/gl32.h"))
+for sdk_var in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+    val = os.environ.get(sdk_var)
+    if val:
+        search_roots.append(os.path.join(val, "ndk/*/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/GLES3/gl32.h"))
+search_roots.append(os.path.expanduser("~/Android/Sdk/ndk/*/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/GLES3/gl32.h"))
+
+ndk_candidates = []
+for pat in search_roots:
+    ndk_candidates.extend(sorted(glob.glob(pat)))
 if not ndk_candidates:
-    sys.exit("ERROR: Android NDK GLES3/gl32.h not found")
+    sys.exit("ERROR: Android NDK GLES3/gl32.h not found (set ANDROID_NDK_HOME)")
 GL32_H = ndk_candidates[-1]
 
 # Functions implemented by hand in client_gles_custom.c & server_gles_custom.c
