@@ -412,6 +412,7 @@ class MainActivity : Activity() {
         ) { idx ->
             selectedInputMode = if (idx == 0) InputMode.TOUCH else InputMode.TRACKPAD
             uiPrefs.edit().putString(WaylandWindowActivity.PREF_INPUT_MODE, selectedInputMode.cliValue).apply()
+            WaylandBridge.nextWindowInputMode = selectedInputMode
             renderCurrentTab()
         }
         inputRow.addView(inputTitle)

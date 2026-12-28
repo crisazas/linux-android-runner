@@ -695,6 +695,13 @@ class WaylandWindowActivity : Activity(), WaylandBridge.WindowActivityCallbacks 
     override fun onResume() {
         super.onResume()
         WaylandBridge.setForegroundActivity(this)
+        val savedMode = InputMode.fromCli(prefs.getString(PREF_INPUT_MODE, inputMode.cliValue))
+        if (savedMode != inputMode) {
+            inputMode = savedMode
+            updateInputModeUi()
+        } else if (inputMode == InputMode.TOUCH) {
+            cursorOverlay.setCursorVisible(false)
+        }
         showFloatingKbButton = prefs.getBoolean(PREF_FLOATING_KB_BTN, false)
         updateOverlayVisibility()
         if (!vsyncActive) {
@@ -714,6 +721,13 @@ class WaylandWindowActivity : Activity(), WaylandBridge.WindowActivityCallbacks 
         super.onNewIntent(intent)
         intent?.getStringExtra(EXTRA_TITLE)?.takeIf { it.isNotBlank() }?.let {
             updateWindowTitle(it)
+        }
+        val extraMode = intent?.getStringExtra(EXTRA_INPUT_MODE)
+            ?: prefs.getString(PREF_INPUT_MODE, inputMode.cliValue)
+        val nextMode = InputMode.fromCli(extraMode)
+        if (nextMode != inputMode) {
+            inputMode = nextMode
+            updateInputModeUi()
         }
     }
 
@@ -1036,8 +1050,11 @@ private class WaylandSurfaceView(
     }
 
     override fun onGenericMotionEvent(event: MotionEvent): Boolean {
-        val isMouse = (event.source and android.view.InputDevice.SOURCE_MOUSE) != 0
-        val isStylus = (event.source and android.view.InputDevice.SOURCE_STYLUS) != 0 ||
+        // Use isFromSource() rather than `(source and SOURCE_MOUSE) != 0`, because SOURCE_MOUSE
+        // shares the low SOURCE_CLASS_POINTER (0x2) bit with SOURCE_TOUCHSCREEN.
+        val isMouse = event.isFromSource(android.view.InputDevice.SOURCE_MOUSE) &&
+            (event.pointerCount == 0 || event.getToolType(0) != MotionEvent.TOOL_TYPE_FINGER)
+        val isStylus = event.isFromSource(android.view.InputDevice.SOURCE_STYLUS) ||
             (event.pointerCount > 0 && event.getToolType(0) == MotionEvent.TOOL_TYPE_STYLUS)
         if (isMouse || isStylus) {
             val maxW = (width - 1).coerceAtLeast(0).toFloat()
@@ -1068,6 +1085,9 @@ private class WaylandSurfaceView(
                     cursorOverlay.updatePosition(cursorX, cursorY, false)
                     val btn = mapAndroidPointerButton(event.actionButton)
                     WaylandBridge.sendPointer(windowId, WaylandBridge.POINTER_BUTTON_UP, cursorX, cursorY, button = btn)
+                    if (!isMouse && getInputMode() != InputMode.TRACKPAD) {
+                        cursorOverlay.setCursorVisible(false)
+                    }
                     return true
                 }
                 MotionEvent.ACTION_SCROLL -> {
@@ -1094,9 +1114,11 @@ private class WaylandSurfaceView(
         else -> WaylandBridge.BTN_LEFT
     }
 
+    private var hardwarePointerActive = false
+    private var hardwarePointerIsMouse = false
     private var hardwareMouseDownButton = WaylandBridge.BTN_LEFT
 
-    private fun handleHardwarePointerEvent(event: MotionEvent): Boolean {
+    private fun handleHardwarePointerEvent(event: MotionEvent, isMouse: Boolean): Boolean {
         val maxW = (width - 1).coerceAtLeast(0).toFloat()
         val maxH = (height - 1).coerceAtLeast(0).toFloat()
         cursorX = event.x.coerceIn(0f, maxW)
@@ -1104,6 +1126,8 @@ private class WaylandSurfaceView(
         cursorOverlay.setCursorVisible(true)
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                hardwarePointerActive = true
+                hardwarePointerIsMouse = isMouse
                 val bs = event.buttonState
                 hardwareMouseDownButton = when {
                     (bs and (MotionEvent.BUTTON_SECONDARY or MotionEvent.BUTTON_STYLUS_PRIMARY)) != 0 -> WaylandBridge.BTN_RIGHT
@@ -1124,7 +1148,13 @@ private class WaylandSurfaceView(
                 WaylandBridge.sendPointer(windowId, WaylandBridge.POINTER_MOVE, cursorX, cursorY)
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                val keepCursor = hardwarePointerIsMouse || getInputMode() == InputMode.TRACKPAD
+                hardwarePointerActive = false
+                hardwarePointerIsMouse = false
                 cursorOverlay.updatePosition(cursorX, cursorY, false)
+                if (!keepCursor) {
+                    cursorOverlay.setCursorVisible(false)
+                }
                 WaylandBridge.sendPointer(
                     windowId,
                     WaylandBridge.POINTER_BUTTON_UP,
@@ -1144,12 +1174,15 @@ private class WaylandSurfaceView(
                 requestFocus()
             }
         }
-        val isHardwareMouse = (event.source and android.view.InputDevice.SOURCE_MOUSE) != 0
+        // IMPORTANT: Use isFromSource(SOURCE_MOUSE) — `(source and SOURCE_MOUSE) != 0` wrongly
+        // matches SOURCE_TOUCHSCREEN because both share the SOURCE_CLASS_POINTER (0x2) bit!
+        val isHardwareMouse = event.isFromSource(android.view.InputDevice.SOURCE_MOUSE) &&
+            (event.pointerCount == 0 || event.getToolType(0) != MotionEvent.TOOL_TYPE_FINGER)
         val isStylusRightClick = event.pointerCount > 0 &&
             event.getToolType(0) == MotionEvent.TOOL_TYPE_STYLUS &&
             (event.buttonState and (MotionEvent.BUTTON_STYLUS_PRIMARY or MotionEvent.BUTTON_STYLUS_SECONDARY)) != 0
-        if (isHardwareMouse || isStylusRightClick) {
-            return handleHardwarePointerEvent(event)
+        if (isHardwareMouse || isStylusRightClick || hardwarePointerActive) {
+            return handleHardwarePointerEvent(event, isHardwareMouse)
         }
         return if (getInputMode() == InputMode.TRACKPAD) {
             handleTrackpadTouch(event)
