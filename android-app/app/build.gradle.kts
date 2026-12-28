@@ -2,9 +2,13 @@ plugins {
     id("com.android.application")
 }
 
+val larVersionName = (project.findProperty("larVersionName") as String?)?.takeIf { it.isNotBlank() } ?: "0.1.0-alpha.1"
+val larVersionCode = (project.findProperty("larVersionCode") as String?)?.toIntOrNull() ?: 1
+val larCompileSdk = (project.findProperty("larCompileSdk") as String?)?.toIntOrNull() ?: 37
+
 android {
     namespace = "com.lar.runner"
-    compileSdk = 37
+    compileSdk = larCompileSdk
 
     defaultConfig {
         applicationId = "com.lar.runner"
@@ -13,8 +17,8 @@ android {
         // without root (same mechanism used by Termux). Runtime requires Android 11+ (API 30).
         minSdk = 28
         targetSdk = 28
-        versionCode = 1
-        versionName = "0.2.0"
+        versionCode = larVersionCode
+        versionName = larVersionName
 
         ndk {
             abiFilters += listOf("arm64-v8a")

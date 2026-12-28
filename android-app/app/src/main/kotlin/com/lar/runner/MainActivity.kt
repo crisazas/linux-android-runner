@@ -9,6 +9,8 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.text.Editable
 import android.text.TextWatcher
 import android.util.Log
@@ -27,7 +29,9 @@ import android.widget.TextView
 import android.widget.Toast
 import com.lar.runner.launcher.LauncherShortcutManager
 import com.lar.runner.rootfs.AppCatalog
+import com.lar.runner.rootfs.AptPackageItem
 import com.lar.runner.rootfs.CatalogApp
+import com.lar.runner.rootfs.DebianAptBrowser
 import com.lar.runner.rootfs.DesktopEntryParser
 import com.lar.runner.rootfs.DistroKind
 import com.lar.runner.rootfs.DistroPreset
@@ -97,6 +101,13 @@ class MainActivity : Activity() {
     private var deviceProfile: DeviceProfile? = null
     private var storeCategoryFilter: String = "All"
     private var storeSearchQuery: String = ""
+    private var aptAppsOnlyFilter: Boolean = true
+    private var aptSearchResults: List<AptPackageItem> = emptyList()
+    private var aptSearching: Boolean = false
+    private var aptLastSearchedQuery: String = ""
+    private var aptSearchGeneration: Int = 0
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private var pendingAptSearch: Runnable? = null
     private var lastCustomCommand: String = "/usr/bin/foot /bin/bash"
     private var lastInstallError: String? = null
     private val logLines = ArrayList<String>()
@@ -701,7 +712,7 @@ class MainActivity : Activity() {
             )
         }
 
-        // M3 Search Bar + Direct custom package install
+        // M3 Search Bar + Direct custom package install + APT index refresh
         val searchRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -709,7 +720,11 @@ class MainActivity : Activity() {
             setPadding(m3.dp(18), m3.dp(4), m3.dp(8), m3.dp(4))
         }
         val searchInput = EditText(this).apply {
-            hint = "Search apps or type any ${distro.pkgManagerName} package…"
+            hint = if (distro == DistroKind.DEBIAN) {
+                "Search 60,000+ Debian APT packages (e.g. blender, vlc, kicad)…"
+            } else {
+                "Search apps or type any ${distro.pkgManagerName} package…"
+            }
             setText(storeSearchQuery)
             setSelection(storeSearchQuery.length)
             setTextColor(m3.onSurface)
@@ -724,6 +739,7 @@ class MainActivity : Activity() {
                     val q = s?.toString() ?: ""
                     if (q != storeSearchQuery) {
                         storeSearchQuery = q
+                        scheduleAptSearch(rootfs, distro)
                         renderStoreListOnly(rootfs, distro)
                     }
                 }
@@ -751,9 +767,68 @@ class MainActivity : Activity() {
         pageContent.addView(
             searchRow,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = m3.dp(12)
+                bottomMargin = m3.dp(10)
             }
         )
+
+        // Debian APT repository status / filter bar
+        if (distro == DistroKind.DEBIAN) {
+            val aptBar = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val hasIdx = DebianAptBrowser.hasAptLists(rootfs)
+            val aptStatusTv = TextView(this).apply {
+                text = if (hasIdx) {
+                    "Debian Testing APT · Type any app name to search live"
+                } else {
+                    "Debian APT index not downloaded yet — tap Update Index"
+                }
+                textSize = 11.5f
+                setTextColor(m3.onSurfaceVariant)
+            }
+            val filterBtn = m3.makePillButton(
+                this,
+                if (aptAppsOnlyFilter) "Apps only" else "All pkgs",
+                if (aptAppsOnlyFilter) m3.secondaryContainer else m3.surfaceContainerHigh,
+                if (aptAppsOnlyFilter) m3.onSecondaryContainer else m3.onSurfaceVariant,
+                padH = 12,
+                padV = 6,
+                textSp = 11f
+            ) {
+                aptAppsOnlyFilter = !aptAppsOnlyFilter
+                aptLastSearchedQuery = ""
+                scheduleAptSearch(rootfs, distro, immediate = true)
+                renderCurrentTab()
+            }
+            val updateIdxBtn = m3.makePillButton(
+                this,
+                if (installingPkgId == "apt-update") "Updating…" else "↻ Update Index",
+                if (hasIdx) m3.surfaceContainerHigh else m3.primary,
+                if (hasIdx) m3.onSurface else m3.onPrimary,
+                padH = 12,
+                padV = 6,
+                textSp = 11f
+            ) {
+                if (installingPkgId == null) updateAptIndex(rootfs, distro)
+            }
+            aptBar.addView(aptStatusTv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = m3.dp(8)
+            })
+            aptBar.addView(filterBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                rightMargin = m3.dp(6)
+            })
+            aptBar.addView(updateIdxBtn)
+            pageContent.addView(
+                aptBar,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = m3.dp(10)
+                }
+            )
+            if (storeSearchQuery.trim().length >= 2 && aptLastSearchedQuery != storeSearchQuery.trim()) {
+                scheduleAptSearch(rootfs, distro, immediate = true)
+            }
+        }
 
         // Category Filter Chips (Horizontal Scroll)
         val categories = listOf("All") + AppCatalog.entries.map { it.category }.distinct()
@@ -822,9 +897,9 @@ class MainActivity : Activity() {
                     pkgs.any { it.lowercase().contains(q) })
         }
 
-        if (filtered.isEmpty()) {
+        if (filtered.isEmpty() && (distro != DistroKind.DEBIAN || q.length < 2)) {
             val hint = TextView(this).apply {
-                text = "No catalog match for \"$storeSearchQuery\". Tap Install in the search bar to install it directly via ${distro.pkgManagerName}."
+                text = "No catalog match for \"$storeSearchQuery\". Type at least 2 characters to search Debian APT live, or tap Install to install directly via ${distro.pkgManagerName}."
                 textSize = 13f
                 setTextColor(m3.onSurfaceVariant)
                 setPadding(m3.dp(8), m3.dp(12), m3.dp(8), m3.dp(12))
@@ -833,9 +908,285 @@ class MainActivity : Activity() {
             return
         }
 
-        for (entry in filtered) {
-            host.addView(buildStoreCard(entry, rootfs, distro))
+        if (filtered.isNotEmpty()) {
+            if (q.length >= 2 && distro == DistroKind.DEBIAN) {
+                host.addView(m3.makeSectionTitle(this, "FEATURED APPS"))
+            }
+            for (entry in filtered) {
+                host.addView(buildStoreCard(entry, rootfs, distro))
+            }
         }
+
+        // Live Debian APT repository results
+        if (distro == DistroKind.DEBIAN && q.length >= 2) {
+            host.addView(m3.makeSectionTitle(this, "DEBIAN APT REPOSITORY"))
+            when {
+                !DebianAptBrowser.hasAptLists(rootfs) -> {
+                    val notice = TextView(this).apply {
+                        text = "Local APT package index is empty. Tap '↻ Update Index' above to download Debian's package catalog."
+                        textSize = 12.5f
+                        setTextColor(m3.onSurfaceVariant)
+                        setPadding(m3.dp(8), m3.dp(6), m3.dp(8), m3.dp(12))
+                    }
+                    host.addView(notice)
+                }
+                aptSearching -> {
+                    val searchingTv = TextView(this).apply {
+                        text = "Searching Debian APT for \"$storeSearchQuery\"…"
+                        textSize = 12.5f
+                        setTextColor(m3.primary)
+                        setPadding(m3.dp(8), m3.dp(6), m3.dp(8), m3.dp(12))
+                    }
+                    host.addView(searchingTv)
+                }
+                aptSearchResults.isEmpty() -> {
+                    val emptyTv = TextView(this).apply {
+                        text = if (aptAppsOnlyFilter) {
+                            "No app packages matched \"$storeSearchQuery\". Try switching 'Apps only' → 'All pkgs' above to include libraries and dev packages."
+                        } else {
+                            "No Debian APT packages matched \"$storeSearchQuery\"."
+                        }
+                        textSize = 12.5f
+                        setTextColor(m3.onSurfaceVariant)
+                        setPadding(m3.dp(8), m3.dp(6), m3.dp(8), m3.dp(12))
+                    }
+                    host.addView(emptyTv)
+                }
+                else -> {
+                    val featuredPkgs = filtered.flatMap { it.debianPackages }.toSet()
+                    val deduped = aptSearchResults.filter { it.packageName !in featuredPkgs }
+                    val showList = if (deduped.isNotEmpty()) deduped else aptSearchResults
+                    for (item in showList) {
+                        host.addView(buildAptPackageCard(item, rootfs, distro))
+                    }
+                }
+            }
+        }
+    }
+
+    private fun buildAptPackageCard(item: AptPackageItem, rootfs: File, distro: DistroKind): View {
+        val isBusy = installingPkgId == "apt:${item.packageName}" || installingPkgId == "rm:${item.packageName}"
+        val anyBusy = installingPkgId != null
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = m3.rippleShape(m3.surfaceContainer, 22f)
+            setPadding(m3.dp(16), m3.dp(14), m3.dp(14), m3.dp(14))
+            setOnClickListener { showAptPackageDetails(item, rootfs, distro) }
+        }
+
+        val badgeIcon = TextView(this).apply {
+            text = "apt"
+            textSize = 12f
+            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setTextColor(if (item.installed) m3.onTertiaryContainer else m3.onSecondaryContainer)
+            background = m3.shape(if (item.installed) m3.tertiaryContainer else m3.secondaryContainer, 14f)
+        }
+        card.addView(badgeIcon, LinearLayout.LayoutParams(m3.dp(42), m3.dp(42)))
+
+        val textCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(m3.dp(12), 0, m3.dp(10), 0)
+        }
+        textCol.addView(TextView(this).apply {
+            text = item.packageName
+            textSize = 14.5f
+            setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
+            setTextColor(m3.onSurface)
+        })
+        textCol.addView(TextView(this).apply {
+            text = item.summary
+            textSize = 11.5f
+            maxLines = 2
+            setTextColor(m3.onSurfaceVariant)
+            setPadding(0, m3.dp(2), 0, 0)
+        })
+        card.addView(textCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        val actionBtn = when {
+            isBusy -> m3.makePillButton(this, "…", m3.surfaceContainerHighest, m3.primary, padH = 14, padV = 9, textSp = 12f) {}
+            item.installed -> m3.makePillButton(
+                this,
+                "Remove",
+                if (anyBusy) m3.surfaceContainerHigh else m3.errorContainer,
+                if (anyBusy) m3.onSurfaceVariant else m3.onErrorContainer,
+                padH = 14,
+                padV = 9,
+                textSp = 11.5f
+            ) {
+                if (!anyBusy) confirmRemovePackage(item.packageName, distro)
+            }
+            else -> m3.makePillButton(
+                this,
+                "Install",
+                if (anyBusy) m3.surfaceContainerHigh else m3.primary,
+                if (anyBusy) m3.onSurfaceVariant else m3.onPrimary,
+                padH = 16,
+                padV = 9,
+                textSp = 12f
+            ) {
+                if (!anyBusy) {
+                    installPackagesInternal(
+                        pkgId = "apt:${item.packageName}",
+                        displayName = item.packageName,
+                        packages = listOf(item.packageName),
+                        isTurnip = false,
+                        isFoot = item.packageName == "foot"
+                    )
+                }
+            }
+        }
+        card.addView(actionBtn)
+
+        card.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = m3.dp(8) }
+        return card
+    }
+
+    private fun scheduleAptSearch(rootfs: File, distro: DistroKind, immediate: Boolean = false) {
+        pendingAptSearch?.let { uiHandler.removeCallbacks(it) }
+        if (distro != DistroKind.DEBIAN) return
+        val q = storeSearchQuery.trim()
+        if (q.length < 2) {
+            aptSearchResults = emptyList()
+            aptSearching = false
+            aptLastSearchedQuery = ""
+            return
+        }
+        if (!DebianAptBrowser.hasAptLists(rootfs)) return
+
+        val gen = ++aptSearchGeneration
+        val appsOnly = aptAppsOnlyFilter
+        val mode = selectedMode
+        aptSearching = true
+
+        val runnable = Runnable {
+            Thread {
+                val results = DebianAptBrowser.searchPackages(
+                    launcher = launcher,
+                    mode = mode,
+                    rootfs = rootfs,
+                    rawQuery = q,
+                    appsOnly = appsOnly,
+                    limit = 60
+                )
+                runOnUiThread {
+                    if (gen != aptSearchGeneration) return@runOnUiThread
+                    aptSearchResults = results
+                    aptSearching = false
+                    aptLastSearchedQuery = q
+                    if (currentTab == NavTab.STORE) {
+                        renderStoreListOnly(rootfs, distro)
+                    }
+                }
+            }.start()
+        }
+        pendingAptSearch = runnable
+        uiHandler.postDelayed(runnable, if (immediate) 0L else 280L)
+    }
+
+    private fun showAptPackageDetails(item: AptPackageItem, rootfs: File, distro: DistroKind) {
+        val mode = selectedMode
+        Thread {
+            val info = DebianAptBrowser.getPackageInfo(launcher, mode, rootfs, item.packageName)
+            runOnUiThread {
+                val b = AlertDialog.Builder(this)
+                    .setTitle(item.packageName)
+                    .setMessage(info)
+                    .setNegativeButton("Close", null)
+                if (installingPkgId == null) {
+                    if (item.installed) {
+                        b.setPositiveButton("Remove") { _, _ -> confirmRemovePackage(item.packageName, distro) }
+                    } else {
+                        b.setPositiveButton("Install") { _, _ ->
+                            installPackagesInternal(
+                                pkgId = "apt:${item.packageName}",
+                                displayName = item.packageName,
+                                packages = listOf(item.packageName),
+                                isTurnip = false,
+                                isFoot = item.packageName == "foot"
+                            )
+                        }
+                    }
+                }
+                b.show()
+            }
+        }.start()
+    }
+
+    private fun confirmRemovePackage(pkgName: String, distro: DistroKind) {
+        AlertDialog.Builder(this)
+            .setTitle("Remove $pkgName?")
+            .setMessage("Uninstall $pkgName and unused dependencies from your Linux environment?")
+            .setPositiveButton("Remove") { _, _ -> runAptShellAction("rm:$pkgName", "Removing $pkgName…", DebianAptBrowser.buildRemoveCommand(distro, pkgName)) }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun updateAptIndex(rootfs: File, distro: DistroKind) {
+        runAptShellAction("apt-update", "Updating Debian APT index…", DebianAptBrowser.buildUpdateIndexCommand(distro))
+    }
+
+    private fun runAptShellAction(actionId: String, busyLabel: String, shellCmd: String) {
+        if (installingPkgId != null) return
+        val mode = selectedMode
+        val rootfs = rootfsManager.rootfsDirFor(mode)
+        if (!rootfsManager.isInstalled(mode)) return
+        val distro = AppCatalog.detectDistro(rootfs)
+
+        installingPkgId = actionId
+        showBusy(busyLabel, null)
+        renderCurrentTab()
+        appendLog("=== $busyLabel ===")
+
+        Thread {
+            try {
+                val proc = launcher.buildProcessBuilder(
+                    mode = mode,
+                    rootfs = rootfs,
+                    guestCommand = listOf("/bin/sh", "-c", shellCmd),
+                    enableWayland = false,
+                    verbose = false,
+                    storageShare = StorageShareMode.OFF
+                ).start()
+                BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
+                    var line: String?
+                    while (reader.readLine().also { line = it } != null) {
+                        val l = line ?: continue
+                        Log.i(TAG, "[$actionId] $l")
+                        appendLog(l)
+                    }
+                }
+                val exitCode = proc.waitFor()
+                if (exitCode == 0) {
+                    lastInstallError = null
+                    appendLog("$busyLabel finished successfully.")
+                } else {
+                    lastInstallError = "APT operation failed (exit=$exitCode). Check System → Diagnostics Log."
+                }
+                runOnUiThread {
+                    installingPkgId = null
+                    hideBusy()
+                    aptLastSearchedQuery = ""
+                    syncAndroidLauncherInBackground()
+                    renderCurrentTab()
+                    if (storeSearchQuery.trim().length >= 2) {
+                        scheduleAptSearch(rootfs, distro, immediate = true)
+                    }
+                }
+            } catch (t: Throwable) {
+                appendLog("APT error: ${t.message}")
+                runOnUiThread {
+                    installingPkgId = null
+                    hideBusy()
+                    renderCurrentTab()
+                }
+            }
+        }.start()
     }
 
     private fun buildStoreCard(app: CatalogApp, rootfs: File, distro: DistroKind): View {
@@ -858,6 +1209,8 @@ class MainActivity : Activity() {
                 "Audio" -> "♪"
                 "Media" -> "▶"
                 "Graphics" -> "✦"
+                "Office" -> "▤"
+                "Files" -> "▣"
                 "Dev" -> "{}"
                 else -> app.name.take(2).uppercase()
             }
@@ -1709,8 +2062,12 @@ class MainActivity : Activity() {
                 runOnUiThread {
                     installingPkgId = null
                     hideBusy()
+                    aptLastSearchedQuery = ""
                     syncAndroidLauncherInBackground()
                     renderCurrentTab()
+                    if (storeSearchQuery.trim().length >= 2) {
+                        scheduleAptSearch(rootfs, distro, immediate = true)
+                    }
                 }
             } catch (t: Throwable) {
                 Log.e(TAG, "PKG_INSTALL_ERROR app=$pkgId", t)
@@ -1718,8 +2075,12 @@ class MainActivity : Activity() {
                 runOnUiThread {
                     installingPkgId = null
                     hideBusy()
+                    aptLastSearchedQuery = ""
                     syncAndroidLauncherInBackground()
                     renderCurrentTab()
+                    if (storeSearchQuery.trim().length >= 2) {
+                        scheduleAptSearch(rootfs, distro, immediate = true)
+                    }
                 }
             }
         }.start()

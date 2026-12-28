@@ -4,7 +4,17 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 OUT_DIR="${REPO_ROOT}/core-runtime/target/aarch64-linux-android/release"
-NDK_CLANG="${NDK_CLANG:-/home/console/Android/Sdk/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang}"
+if [[ -z "${NDK_CLANG:-}" ]]; then
+  NDK_DIR="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
+  if [[ -z "${NDK_DIR}" ]]; then
+    NDK_DIR="$(ls -d "${ANDROID_HOME:-${ANDROID_SDK_ROOT:-${HOME}/Android/Sdk}}/ndk/"* 2>/dev/null | sort -V | tail -n 1 || true)"
+  fi
+  if [[ -n "${NDK_DIR}" && -x "${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang" ]]; then
+    NDK_CLANG="${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang"
+  else
+    NDK_CLANG="/home/console/Android/Sdk/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang"
+  fi
+fi
 GUEST_CC="${GUEST_CC:-aarch64-linux-gnu-gcc}"
 
 mkdir -p "${OUT_DIR}" "${SCRIPT_DIR}/build"

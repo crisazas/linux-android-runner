@@ -2,11 +2,22 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-NDK_CLANG="${NDK_CLANG:-/home/console/Android/Sdk/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang}"
+if [[ -z "${NDK_CLANG:-}" ]]; then
+  NDK_DIR="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
+  if [[ -z "${NDK_DIR}" ]]; then
+    NDK_DIR="$(ls -d "${ANDROID_HOME:-${ANDROID_SDK_ROOT:-${HOME}/Android/Sdk}}/ndk/"* 2>/dev/null | sort -V | tail -n 1 || true)"
+  fi
+  if [[ -n "${NDK_DIR}" && -x "${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang" ]]; then
+    NDK_CLANG="${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang"
+  else
+    NDK_CLANG="/home/console/Android/Sdk/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang"
+  fi
+fi
+export NDK_CLANG
 JNI_DIR="${REPO_ROOT}/android-app/app/src/main/jniLibs/arm64-v8a"
 JAVA_HOME_21="/usr/lib/jvm/java-21-openjdk-amd64"
 
-if [[ -d "${JAVA_HOME_21}" ]]; then
+if [[ -z "${JAVA_HOME:-}" && -d "${JAVA_HOME_21}" ]]; then
   export JAVA_HOME="${JAVA_HOME_21}"
 fi
 
@@ -55,7 +66,18 @@ if [[ -z "${GRADLE_BIN}" ]]; then
   exit 1
 fi
 
-(cd "${REPO_ROOT}/android-app" && "${GRADLE_BIN}" assembleDebug --no-daemon)
+GRADLE_ARGS=(assembleDebug --no-daemon)
+if [[ -n "${LAR_VERSION_NAME:-}" ]]; then
+  GRADLE_ARGS+=("-PlarVersionName=${LAR_VERSION_NAME}")
+fi
+if [[ -n "${LAR_VERSION_CODE:-}" ]]; then
+  GRADLE_ARGS+=("-PlarVersionCode=${LAR_VERSION_CODE}")
+fi
+if [[ -n "${LAR_COMPILE_SDK:-}" ]]; then
+  GRADLE_ARGS+=("-PlarCompileSdk=${LAR_COMPILE_SDK}")
+fi
+
+(cd "${REPO_ROOT}/android-app" && "${GRADLE_BIN}" "${GRADLE_ARGS[@]}")
 
 APK="${REPO_ROOT}/android-app/app/build/outputs/apk/debug/app-debug.apk"
 echo "[build-android] Built APK: ${APK} ($(stat -c%s "${APK}") bytes)"

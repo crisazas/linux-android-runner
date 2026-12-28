@@ -14,10 +14,10 @@ if [[ -f "${OUT}" && "${FORCE_REBUILD_VIRGL:-0}" != "1" ]]; then
   exit 0
 fi
 
-# Locate Android NDK (prefer NDK 28/29 from ANDROID_NDK_HOME or ~/Android/Sdk/ndk)
-NDK_DIR="${ANDROID_NDK_HOME:-}"
+# Locate Android NDK (prefer NDK 28/29 from ANDROID_NDK_HOME or ANDROID_HOME/ndk)
+NDK_DIR="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
 if [[ -z "${NDK_DIR}" ]]; then
-  NDK_DIR="$(ls -d "${HOME}/Android/Sdk/ndk/"* 2>/dev/null | sort -V | head -n 1 || true)"
+  NDK_DIR="$(ls -d "${ANDROID_HOME:-${ANDROID_SDK_ROOT:-${HOME}/Android/Sdk}}/ndk/"* 2>/dev/null | sort -V | tail -n 1 || true)"
 fi
 if [[ -z "${NDK_DIR}" || ! -d "${NDK_DIR}" ]]; then
   echo "ERROR: Android NDK not found. Set ANDROID_NDK_HOME." >&2
